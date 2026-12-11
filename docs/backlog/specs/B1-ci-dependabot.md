@@ -43,9 +43,27 @@ the workflow's actions are kept current by Dependabot, so the fork never drifts 
 
 - The CI run on this PR is green on all four jobs; the PR's test plan links the run.
 - Windows + Node 20 proves `npm test` works under `cmd.exe` without a glob (PR #1 review §6.2).
+- Dependabot can't be tested from a PR: it reads `dependabot.yml` from the default branch (`main`), and this repo is a
+  fork, where version updates stay off until the owner enables them (Settings → Advanced Security → "Dependabot
+  version updates" → Enable). Until then the config is checked by eye; the first monthly PRs after that confirm it.
 
 ## Out of scope
 
 - Publishing to npm; release workflows; coverage reports; branch protection (the owner's settings).
+- macOS runners and Node 24+: the matrix is the plan's (Linux and Windows, Node 20 as the `engines` floor and 22).
+  Widening it is the owner's call.
 
 ## Review
+
+### B1 review (PR #2), step 2
+
+| Finding | Outcome |
+|---|---|
+| F1 npm group should be `dependency-type: production`, or Dependabot proposes the breaking `hoodiecrow-imap` 2.1.0 | Not changed: wrong. Version updates only raise outdated dependencies to newer releases; `hoodiecrow-imap` 3.3.1 is the installed and latest release (`npm view`, 2026-12-11), so 2.1.0 (a downgrade npm audit offers) is never proposed. The spec wants all updates grouped; dev dependencies are kept current too. |
+| F2 the Dependabot half is unverified | Fixed in the spec's Tests: the config takes effect only from `main`, and on a fork only after the owner enables version updates (GitHub docs, "Configuring Dependabot version updates"). Reusing the group name `monthly` in both blocks is fine: groups are configured per ecosystem. |
+| F3 CI doesn't enforce "none skipped" | Not changed: the proposed grep wouldn't catch the case it describes (a no-match filter reports `# tests 1`, `# pass 1`), it writes to a `.ci/` folder that doesn't exist, and a skip count can't be a hard CI rule because specs may allow a platform-only skip. A change to the `test` script shows in the diff the review reads. |
+| F4 matrix vs the Goal (macOS, Node 24/26) | Spec: the boundary is stated under Out of scope. (pi's "22 is an EOL line" is wrong: Node 22 is in maintenance until 2027-04-30.) |
+| Nit (a) quoted Node versions | Not changed: nothing to fix (pi agrees). |
+| Nit (b) PLAN.md status column | Not changed: the Status column is the run's record, updated after a merge, not an item's. |
+| Nit (c) README sentence twice | Not changed: each is required by a different rule (D7, Build step 3). |
+| §5 two runs per push (push + pull_request) | Not changed: by design, the spec asks for both triggers on all branches. |
