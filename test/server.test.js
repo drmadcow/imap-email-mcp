@@ -287,6 +287,22 @@ for (const layout of Object.keys(LAYOUTS)) {
       const tail = await call(mcp, 'get_email', { folder: L.odd, uid: 3, max_chars: 100000, offset: huge.text_next_offset });
       assert.equal(tail.text.length, 20000);
       assert.equal(tail.text_truncated, undefined, 'last window is not truncated');
+      const past = await call(mcp, 'get_email', { uid: 4, offset: 900000 });
+      assert.equal(past.text, '');
+      assert.equal(past.text_past_end, true, 'an offset past the end is marked, not an empty email');
+      assert.equal(tail.text_past_end, undefined);
+      for (const offset of [1e21, 2e9]) {
+        assert.match((await call(mcp, 'get_email', { uid: 4, offset })).error, /offset must be a whole number from 0 to 1000000000/);
+      }
+    });
+
+    it('get_email pages the HTML separately with html_offset', async () => {
+      const first = await call(mcp, 'get_email', { uid: 5, include_html: true, max_chars: 100 });
+      assert.equal(first.html_next_offset, 100);
+      const next = await call(mcp, 'get_email', { uid: 5, include_html: true, max_chars: 100, html_offset: 100 });
+      assert.equal(next.html_offset, 100);
+      assert.equal(next.text_offset, undefined, 'the text window stays at its own offset');
+      assert.equal(first.html + next.html, (await call(mcp, 'get_email', { uid: 5, include_html: true, max_chars: 200 })).html);
     });
 
     it('search_emails matches subject and sender', async () => {
@@ -487,10 +503,41 @@ describe('configuration', () => {
     assert.match(problems.join('\n'), /MAX_BODY_CHARS/);
     assert.match(problems.join('\n'), /IMAP_SOCKET_TIMEOUT/);
     assert.deepEqual(validateConfig(load(base)), []);
+    assert.match(validateConfig(load({ ...base, MAX_BODY_CHARS: '200000' })).join('\n'), /MAX_BODY_CHARS must be at most 100000/);
   });
   it('IMAP_CONNECTION_TIMEOUT wins over the old IMAP_AUTH_TIMEOUT name', async () => {
     const { loadConfig: load } = await import('../server.js');
     assert.equal(load({ ...base, IMAP_AUTH_TIMEOUT: '7000' }).imap.connectionTimeout, 7000);
     assert.equal(load({ ...base, IMAP_AUTH_TIMEOUT: '7000', IMAP_CONNECTION_TIMEOUT: '9000' }).imap.connectionTimeout, 9000);
+  });
+});
+
+describe('a server that refuses to flag messages \\Deleted', () => {
+  it('reports a copy that could not flag its original instead of failing after the copy', async () => {
+    const refuseDeletedFlag = (server) => {
+      const original = server.getCommandHandler('UID STORE');
+      server.setCommandHandler('UID STORE', (connection, parsed, data, callback) => {
+        if (/\\Deleted/i.test(data)) {
+          connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'No' }] }, 'UID STORE', parsed, data);
+          return callback();
+        }
+        return original(connection, parsed, data, callback);
+      });
+    };
+    const server = await startImap('plain', [refuseDeletedFlag]);
+    const port = server.address().port;
+    const mcp = await connectMcp(envFor(port));
+    const moved = await call(mcp, 'move_email', { uid: 9, target_folder: LAYOUTS.plain.archive });
+    assert.ok(!moved.error, moved.error);
+    assert.match(moved.source_message, /still in the source folder.*do not retry/);
+    assert.ok(!(await inspect(port, 'INBOX')).find((m) => m.uid === 9).flags.includes('\\Deleted'));
+    assert.ok((await inspect(port, LAYOUTS.plain.archive)).some((m) => m.parsed.subject === 'Message 9'));
+    await call(mcp, 'create_draft', { to: 'a@example.com', subject: 'keep me', body: 'one' });
+    const draft = (await call(mcp, 'list_drafts')).messages.find((m) => m.subject === 'keep me');
+    const updated = await call(mcp, 'update_draft', { uid: draft.uid, body: 'two' });
+    assert.ok(!updated.error, updated.error);
+    assert.match(updated.old_draft, /still in Drafts.*do not retry/);
+    await mcp.close();
+    await new Promise((resolve) => server.close(resolve));
   });
 });

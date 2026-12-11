@@ -97,6 +97,9 @@ export function validateConfig(config) {
   if (!config.imap.pass) missing.push('IMAP_PASSWORD');
   const problems = missing.length ? [`Missing required environment variables: ${missing.join(', ')}`] : [];
   problems.push(...(config.invalid || []));
+  if (config.maxBodyChars > MAX_CHARS_CEILING) {
+    problems.push(`MAX_BODY_CHARS must be at most ${MAX_CHARS_CEILING} (got ${config.maxBodyChars})`);
+  }
   if (!['auto', 'true', 'false'].includes(config.saveSent)) {
     problems.push(`SMTP_SAVE_SENT must be auto, true or false (got "${config.saveSent}")`);
   }
@@ -136,21 +139,26 @@ function parseLimit(value) {
   return Math.min(Math.floor(n), MAX_LIMIT);
 }
 
-function parseWholeNumber(value, field, min) {
+const MAX_CHARS_CEILING = 100000;
+const MAX_OFFSET = 1000000000;
+
+function parseWholeNumber(value, field, min, max = Number.MAX_SAFE_INTEGER) {
   const n = typeof value === 'string' && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
-  if (!Number.isInteger(n) || n < min) throw new InputError(`${field} must be a whole number of at least ${min}`);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new InputError(`${field} must be a whole number from ${min} to ${max}`);
+  }
   return n;
 }
 
-/** max_chars and offset for get_email/get_draft: validated, and max_chars capped. */
+/** max_chars, offset and html_offset for get_email/get_draft: validated; max_chars capped at 100,000. */
 function parseWindow(config, args) {
-  const ceiling = Math.max(config.maxBodyChars, MAX_CHARS_CEILING);
-  const maxChars =
-    args.max_chars === undefined || args.max_chars === null
-      ? config.maxBodyChars
-      : Math.min(parseWholeNumber(args.max_chars, 'max_chars', 100), ceiling);
-  const offset = args.offset === undefined || args.offset === null ? 0 : parseWholeNumber(args.offset, 'offset', 0);
-  return { maxChars, offset };
+  const given = (key) => args[key] !== undefined && args[key] !== null;
+  const maxChars = given('max_chars')
+    ? Math.min(parseWholeNumber(args.max_chars, 'max_chars', 100, MAX_OFFSET), MAX_CHARS_CEILING)
+    : config.maxBodyChars;
+  const offset = given('offset') ? parseWholeNumber(args.offset, 'offset', 0, MAX_OFFSET) : 0;
+  const htmlOffset = given('html_offset') ? parseWholeNumber(args.html_offset, 'html_offset', 0, MAX_OFFSET) : 0;
+  return { maxChars, offset, htmlOffset };
 }
 
 function parseDate(value, field) {
@@ -296,9 +304,11 @@ function addWindow(out, key, w, offset) {
     out[`${key}_truncated`] = true;
     out[`${key}_next_offset`] = w.nextOffset;
   }
+  // An offset at or past the end returns nothing: say so, so it doesn't read as an empty email.
+  if (offset > 0 && offset >= w.total) out[`${key}_past_end`] = true;
 }
 
-async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0 }) {
+async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0, htmlOffset = 0 }) {
   await client.mailboxOpen(folder, { readOnly: true });
   const msg = await client.fetchOne(String(uid), { uid: true, source: true, flags: true }, { uid: true });
   if (!msg || !msg.source) return null;
@@ -319,7 +329,7 @@ async function readMessage(client, folder, uid, { maxChars, includeHtml, offset 
   };
   addWindow(out, 'text', textWindow(parsed.text || '', offset, maxChars), offset);
   if (includeHtml && parsed.html) {
-    addWindow(out, 'html', textWindow(parsed.html, offset, maxChars), offset);
+    addWindow(out, 'html', textWindow(parsed.html, htmlOffset, maxChars), htmlOffset);
   } else if (parsed.html) {
     out.has_html = true;
   }
@@ -350,10 +360,11 @@ async function removeOne(client, uid) {
     return 'expunged';
   }
   const ok = await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true });
-  if (!ok) throw new Error(`Server refused to flag UID ${uid} as deleted`);
-  return 'flagged-deleted';
+  return ok ? 'flagged-deleted' : 'not-flagged';
 }
 
+const SOURCE_NOT_FLAGGED =
+  'still in the source folder: copied, but the server refused to flag the original as deleted (do not retry)';
 const SOURCE_FLAGGED =
   'flagged \\Deleted in the source folder (the server lacks MOVE and UIDPLUS; your mail client will purge it)';
 
@@ -369,10 +380,10 @@ async function moveOne(client, uid, target) {
     return { newUid: res.uidMap?.get?.(uid) || null, source: 'removed' };
   }
   const res = await client.messageCopy(String(uid), target, { uid: true });
-  if (!res) throw new Error(`Server refused to copy UID ${uid} to "${target}"`);
+  if (!res) throw new Error(`Server refused to copy UID ${uid} to "${target}"; nothing changed`);
+  // The copy exists now. A refused flag is reported, not thrown, so a retry can't duplicate the message.
   const flagged = await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true });
-  if (!flagged) throw new Error(`Copied UID ${uid} to "${target}", but the server refused to flag the original as deleted`);
-  return { newUid: res.uidMap?.get?.(uid) || null, source: SOURCE_FLAGGED };
+  return { newUid: res.uidMap?.get?.(uid) || null, source: flagged ? SOURCE_FLAGGED : SOURCE_NOT_FLAGGED };
 }
 
 /** STORE and MOVE on a missing UID succeed silently, so every mutating tool checks first. */
@@ -465,15 +476,23 @@ const folderProp = (description = 'Folder path as shown by list_folders (default
   description,
 });
 const limitProp = { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `Maximum results (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT})` };
-const MAX_CHARS_CEILING = 100000;
 const windowProps = (config) => ({
   max_chars: {
     type: 'integer',
     minimum: 100,
-    maximum: Math.max(config.maxBodyChars, MAX_CHARS_CEILING),
-    description: `Characters of text/HTML to return (default ${config.maxBodyChars}, max ${Math.max(config.maxBodyChars, MAX_CHARS_CEILING)})`,
+    maximum: MAX_CHARS_CEILING,
+    description: `Characters of text, and of HTML, to return (default ${config.maxBodyChars}, max ${MAX_CHARS_CEILING})`,
   },
-  offset: { type: 'integer', minimum: 0, description: 'Start at this character (from text_next_offset); default 0' },
+  offset: {
+    type: 'integer',
+    minimum: 0,
+    description: 'Start the text at this character (from text_next_offset); default 0',
+  },
+  html_offset: {
+    type: 'integer',
+    minimum: 0,
+    description: 'Start the HTML at this character (from html_next_offset); default 0. Only with HTML.',
+  },
 });
 
 const composeProps = {
@@ -516,8 +535,10 @@ export function toolDefinitions(config) {
     {
       name: 'get_email',
       description:
-        'Read one email by UID: headers, plain text and attachment names. Long bodies come in windows: when ' +
-        'text_truncated is true, call again with offset = text_next_offset. Does not mark it as read.' + UNTRUSTED,
+        'Read one email by UID: headers, plain text and attachment names. Long bodies come in windows of max_chars: ' +
+        'when text_truncated is true, call again with offset = text_next_offset. With include_html the HTML is ' +
+        'windowed separately (html_offset = html_next_offset), so a call returns up to max_chars of each. ' +
+        'Does not mark it as read.' + UNTRUSTED,
       inputSchema: {
         type: 'object',
         properties: {
@@ -558,7 +579,9 @@ export function toolDefinitions(config) {
     },
     {
       name: 'get_draft',
-      description: 'Read one draft by UID, including its HTML body. Long bodies come in windows, as in get_email.',
+      description:
+        'Read one draft by UID, including its HTML body. Long bodies come in windows, as in get_email ' +
+        '(offset for the text, html_offset for the HTML).',
       inputSchema: {
         type: 'object',
         properties: { uid: uidProp('Draft UID (from list_drafts)'), ...windowProps(config) },
@@ -692,9 +715,9 @@ export const handlers = {
   async get_email(config, args) {
     const uid = parseUid(args.uid);
     const folder = parseFolder(args.folder, 'INBOX');
-    const { maxChars, offset } = parseWindow(config, args);
+    const { maxChars, offset, htmlOffset } = parseWindow(config, args);
     return withImap(config, async (client) => {
-      const msg = await readMessage(client, folder, uid, { maxChars, offset, includeHtml: !!args.include_html });
+      const msg = await readMessage(client, folder, uid, { maxChars, offset, htmlOffset, includeHtml: !!args.include_html });
       if (!msg) throw new InputError(`No message with UID ${uid} in "${folder}"`);
       return publicMessage(msg);
     });
@@ -726,10 +749,10 @@ export const handlers = {
 
   async get_draft(config, args) {
     const uid = parseUid(args.uid);
-    const { maxChars, offset } = parseWindow(config, args);
+    const { maxChars, offset, htmlOffset } = parseWindow(config, args);
     return withImap(config, async (client) => {
       const folder = await requireSpecialFolder(client, config, 'drafts');
-      const msg = await readMessage(client, folder, uid, { maxChars, offset, includeHtml: true });
+      const msg = await readMessage(client, folder, uid, { maxChars, offset, htmlOffset, includeHtml: true });
       if (!msg) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
       return publicMessage(msg);
     });
@@ -779,7 +802,11 @@ export const handlers = {
         folder,
         new_uid: res.uid ?? null,
         old_uid: uid,
-        old_draft: removed === 'expunged' ? 'removed' : 'flagged \\Deleted (server lacks UIDPLUS; your mail client will purge it)',
+        old_draft: {
+          expunged: 'removed',
+          'flagged-deleted': 'flagged \\Deleted (server lacks UIDPLUS; your mail client will purge it)',
+          'not-flagged': 'still in Drafts: the new version was saved, but the server refused to flag the old one (do not retry)',
+        }[removed],
       };
     });
   },

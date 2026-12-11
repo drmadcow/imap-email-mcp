@@ -132,7 +132,7 @@ Add to your config file:
 | `ALLOW_PERMANENT_DELETE` | `false` | `true` lets `delete_email` remove mail for good (`permanent: true`) |
 | `SMTP_SAVE_SENT` | `auto` | Copy sent mail to Sent: `auto` skips Gmail and Outlook/Office 365 (they file it themselves), `true` always, `false` never |
 | `IMAP_DRAFTS_FOLDER` / `IMAP_SENT_FOLDER` / `IMAP_TRASH_FOLDER` | auto-detected | Folder path, if detection picks the wrong one |
-| `MAX_BODY_CHARS` | `20000` | `get_email` truncates text/HTML to this many characters |
+| `MAX_BODY_CHARS` | `20000` | Default window for `get_email`/`get_draft` text and HTML, in characters (at most 100,000) |
 
 ### Provider Settings
 
@@ -150,7 +150,7 @@ Add to your config file:
 |------|-------------|
 | `list_folders` | List folders with their special use (Drafts, Sent, Trash...) |
 | `list_emails` | Most recently received emails in a folder; `unseen_only`, `since_date` and `before_date` combine |
-| `get_email` | Read one email (text, optional HTML, attachment names); long bodies are read in windows (`max_chars`, `offset`); does not mark it read |
+| `get_email` | Read one email (text, optional HTML, attachment names); long bodies are read in windows (`max_chars`, `offset`, and `html_offset` for the HTML); does not mark it read |
 | `search_emails` | Search by subject, from, to, body, dates, unread |
 | `list_drafts` | List drafts |
 | `get_draft` | Read one draft, with its HTML |
@@ -209,7 +209,7 @@ Once configured, use natural language:
 - Gmail and `.`-separated servers work: folder paths and Drafts/Sent/Trash come from the server, not hard-coded names.
 - Headers are encoded by nodemailer: no header injection, non-ASCII subjects display correctly.
 - `list_emails` fetches only the messages it returns; filters combine.
-- `get_email` returns long bodies in windows (`max_chars`, capped at 100,000, plus `offset`) and HTML only on request.
+- `get_email` returns long bodies in windows (`max_chars`, capped at 100,000; `offset` for the text and `html_offset` for the HTML, each with its `*_next_offset`) and HTML only on request.
 - A server refusal of SEARCH is reported as an error, not as "no messages"; a malformed `Date:` header no longer breaks listings; numeric settings are validated at startup.
 - New: threaded replies (`reply_to_uid`), `move_email`, `mark_email`, Sent-folder copies.
 - Dependencies: `imap-simple`/`imap` (unmaintained) replaced by `imapflow`; nodemailer 6 → 10 (clears 20+ advisories). `npm audit` is clean.
