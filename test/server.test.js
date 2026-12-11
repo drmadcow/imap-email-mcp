@@ -1335,8 +1335,9 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
 
   it('SMTP: a STARTTLS that fails (an untrusted certificate) stops before AUTH, with no plain-text fallback', async () => {
     await sendWith({ starttls: true }, smtpDefault, (res, smtp) => {
-      // nodemailer reports the handshake's own error (smtp-server's built-in certificate has expired)
-      assert.match(res.error, /^Error: certificate/);
+      // nodemailer reports the handshake's own error (smtp-server's built-in certificate has expired; a fresh one
+      // would be "self-signed certificate")
+      assert.match(res.error, /certificate/i);
       assert.doesNotMatch(res.error, /testpass/);
       assert.deepEqual(smtp.auths, []);
       assert.equal(smtp.received.length, 0);
