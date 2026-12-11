@@ -1254,6 +1254,7 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.equal(yes.scanned, 11);
       assert.equal(yes.scan_limit_reached, undefined);
       assert.equal(yes.total_matches, undefined, 'only the scanned messages are known');
+      assert.equal(yes.structure_unavailable, undefined, 'the server gave every structure');
       const two = await call(mcp, 'search_emails', { has_attachment: true, limit: 2 });
       assert.deepEqual(two.messages.map((m) => m.uid), [5, 4]);
       const no = await call(mcp, 'search_emails', { has_attachment: false, limit: 100 });
@@ -1314,6 +1315,7 @@ for (const layout of Object.keys(LAYOUTS)) {
         'Drafts is searched too'
       );
       assert.equal(files.scanned, 15, 'INBOX 11, Archive 3 and Drafts 1');
+      assert.equal(files.structure_unavailable, undefined);
       assert.ok((await inspect(port, archive)).every((msg) => !msg.flags.includes('\\Seen')), 'nothing marked read');
     });
   });

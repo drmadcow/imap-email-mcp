@@ -119,3 +119,15 @@ entries gain `index` (stable order) and `embedded: true` for embedded images.
 - N3: `test/server.test.js` (scan-cap test) the skip's `scan.capped = true` in `searchAllFolders` has no test of its own; add a fixture whose folder's matches exactly use up the budget.
 - N4: `docs/backlog/specs/B6-listing-search.md:95` the F6 row's counts (25 fail / 108 pass of 133) are the pre-fix head's; say so.
 - N5: `server.js:834` with `structure: false` `readMessage` still builds the (fallback) attachment list `update_draft` never shows; skip it, and keep "no structure asked" apart from "the server gave none".
+
+### B6 review (PR #7), step 3 (after fix check 2)
+
+| Finding | Outcome |
+|---|---|
+| M2 (defect: a test that passes when the feature is broken): nothing asserted `structure_unavailable` is absent when the server gives every structure | Fixed: the one-folder and all-folder `has_attachment` tests assert it is absent (red when every scanned row is counted as unknown) |
+
+#### Leftover nits (fix check 2)
+
+- M1: `server.js:648` `scanned` counts the requested UIDs, so one expunged between the SEARCH and the FETCH counts as scanned (it no longer exists, so not listing it is right); count `batch.length - rows.length` or word `scanned` as "asked for".
+- M3: `server.js` (search_emails description) and `README.md:170` say `structure_unavailable` appears only when some message had no structure, and write it `structure_unavailable: <n>`.
+- M4: `docs/backlog/specs/B6-listing-search.md` leftover nit N2 cites `server.js:1440`/`:1510` from f56c43f; the texts are now at `:1447`/`:1519`.
