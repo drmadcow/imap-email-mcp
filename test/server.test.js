@@ -110,7 +110,8 @@ async function startImap(layout, extraPlugins = []) {
   return server;
 }
 
-async function startSmtp() {
+/** A capturing SMTP server. rejectData refuses every message at DATA; onMessage runs before a message is accepted. */
+async function startSmtp({ rejectData = false, onMessage } = {}) {
   const received = [];
   const server = new SMTPServer({
     secure: false,
@@ -125,6 +126,8 @@ async function startSmtp() {
       const chunks = [];
       stream.on('data', (c) => chunks.push(c));
       stream.on('end', () => {
+        if (rejectData) return cb(Object.assign(new Error('Message refused'), { responseCode: 554 }));
+        onMessage?.();
         received.push({ envelope: session.envelope, raw: Buffer.concat(chunks).toString() });
         cb();
       });
@@ -205,6 +208,36 @@ async function inspect(port, folder) {
   }
 }
 
+/** Store a message as another mail client would (APPEND), for drafts create_draft can't make. */
+async function appendRaw(port, folder, raw, flags = ['\\Draft', '\\Seen']) {
+  const c = new ImapFlow({ host: '127.0.0.1', port, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
+  await c.connect();
+  try {
+    await c.append(folder, raw, flags);
+  } finally {
+    await c.logout();
+  }
+}
+
+/** A raw message without the named header fields (each with its folded lines); the body is left alone. */
+function withoutFields(raw, names) {
+  const end = raw.indexOf('\r\n\r\n');
+  const re = new RegExp(`^(?:${names.join('|')}):.*\\r\\n(?:[ \\t].*\\r\\n)*`, 'gim');
+  return raw.slice(0, end + 2).replace(re, '') + raw.slice(end + 2);
+}
+
+/** An IMAP command handler that answers NO when `when(data)` holds, for a hoodiecrow plugin. */
+const refuse = (command, when = () => true) => (server) => {
+  const original = server.getCommandHandler(command);
+  server.setCommandHandler(command, (connection, parsed, data, callback) => {
+    if (when(data)) {
+      connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'No' }] }, command, parsed, data);
+      return callback();
+    }
+    return original(connection, parsed, data, callback);
+  });
+};
+
 function envFor(imapPort, extra = {}) {
   return {
     IMAP_HOST: '127.0.0.1',
@@ -245,6 +278,8 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.equal(del.inputSchema.properties.permanent, undefined);
       const res = await call(mcp, 'send_email', { to: 'x@example.com', subject: 's', body: 'b' });
       assert.match(res.error, /Sending is disabled/);
+      assert.ok(!names.includes('send_draft'));
+      assert.match((await call(mcp, 'send_draft', { uid: 1 })).error, /Sending is disabled.*Send the draft from your mail client/);
     });
 
     it('lists folders with their real paths and special use', async () => {
@@ -503,8 +538,211 @@ for (const layout of Object.keys(LAYOUTS)) {
       await client.close();
       await new Promise((resolve) => smtp.server.close(resolve));
     });
+
+    describe('send_draft', () => {
+      let smtp;
+      let client;
+      const draftUid = async (subject) => (await call(client, 'list_drafts', { limit: 100 })).messages.find((m) => m.subject === subject)?.uid;
+      before(async () => {
+        smtp = await startSmtp();
+        client = await connectMcp(
+          envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
+        );
+      });
+      after(async () => {
+        await client.close();
+        await new Promise((resolve) => smtp.server.close(resolve));
+      });
+
+      it('sends the stored draft unchanged but for Date and Bcc, files it in Sent and removes the draft', async () => {
+        await call(client, 'create_draft', {
+          reply_to_uid: 3,
+          subject: 'send me',
+          body: 'Plain words',
+          html: '<p>Rich <b>words</b></p>',
+          cc: 'Copy <copy@example.com>',
+          bcc: 'hidden@example.com',
+        });
+        const uid = await draftUid('Re: send me');
+        const stored = (await inspect(port, L.drafts)).find((m) => m.uid === uid);
+        const before = smtp.received.length;
+        const res = await call(client, 'send_draft', { uid });
+        assert.ok(!res.error, res.error);
+        assert.equal(res.sent, true);
+        assert.equal(res.partial, undefined);
+        assert.equal(res.message_id, stored.parsed.messageId);
+        assert.equal(res.sent_copy, `saved to "${L.sent}"`);
+        assert.deepEqual(res.accepted.sort(), ['copy@example.com', 'hidden@example.com', 'replies@example.com'], 'accepted: the envelope addresses');
+        assert.deepEqual(res.rejected, []);
+        assert.equal(smtp.received.length, before + 1);
+        const wire = smtp.received.at(-1);
+        assert.equal(wire.envelope.mailFrom.address, 'me@example.com', 'envelope sender is the address of EMAIL_FROM');
+        assert.deepEqual(
+          wire.envelope.rcptTo.map((r) => r.address).sort(),
+          ['copy@example.com', 'hidden@example.com', 'replies@example.com']
+        );
+        const header = wire.raw.slice(0, wire.raw.indexOf('\r\n\r\n'));
+        assert.doesNotMatch(header, /^Bcc:/im, 'no Bcc header on the wire');
+        assert.doesNotMatch(wire.raw, /hidden@example\.com/, 'the Bcc address is nowhere in the message');
+        assert.equal(withoutFields(wire.raw, ['Date']), withoutFields(stored.raw, ['Date', 'Bcc']), 'byte-for-byte but for Date and Bcc');
+        const onWire = await simpleParser(wire.raw);
+        assert.equal(onWire.messageId, stored.parsed.messageId);
+        assert.equal(onWire.inReplyTo, '<msg3@example.com>');
+        assert.equal(onWire.subject, 'Re: send me');
+        assert.equal(onWire.html, stored.parsed.html);
+        assert.equal(onWire.text, stored.parsed.text);
+        assert.equal((header.match(/^Date:/gim) || []).length, 1, 'one Date header');
+
+        const copy = (await inspect(port, L.sent)).find((m) => m.parsed.messageId === res.message_id);
+        assert.ok(copy, 'Sent copy with the same Message-ID');
+        assert.equal(copy.parsed.bcc.text, 'hidden@example.com', 'the Sent copy keeps Bcc');
+        assert.equal(copy.parsed.date.getTime(), onWire.date.getTime(), 'the Sent copy carries the send Date');
+        assert.equal(withoutFields(copy.raw, ['Date']), withoutFields(stored.raw, ['Date']), 'the Sent copy is the draft but for Date');
+        assert.ok(copy.flags.includes('\\Seen'));
+
+        const drafts = await inspect(port, L.drafts);
+        const left = drafts.find((m) => m.uid === uid);
+        if (layout === 'gmail') {
+          assert.equal(res.draft, 'removed');
+          assert.equal(left, undefined, 'draft removed with UID EXPUNGE');
+        } else {
+          assert.match(res.draft, /^flagged \\Deleted, not removed/);
+          await assertQuotesValue(client, 'send_draft', 'draft', res.draft);
+          assert.ok(left.flags.includes('\\Deleted'), 'draft only flagged without UIDPLUS');
+          assert.ok(drafts.some((m) => m.parsed.subject === 'other draft'), 'unrelated \\Deleted draft untouched');
+        }
+        const again = await call(client, 'send_draft', { uid });
+        assert.match(again.error, layout === 'gmail' ? /No message with UID/ : /flagged \\Deleted.*not sending it/);
+        assert.equal(smtp.received.length, before + 1, 'a retry sends nothing');
+      });
+
+      it('removes a folded Bcc whole, sets Date to the send time, and takes recipients from groups, deduped', async () => {
+        const raw =
+          'From: Me <me@example.com>\r\nTo: a@example.com\r\nCc: Team: c@example.com, A@Example.COM;\r\n' +
+          'Bcc: b1@example.com,\r\n b2@example.com\r\nSubject: folded\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\n' +
+          'Message-ID: <folded-' + layout + '@example.com>\r\n\r\nbody line\r\n';
+        await appendRaw(port, L.drafts, raw);
+        const started = Date.now() - 1000;
+        const res = await call(client, 'send_draft', { uid: await draftUid('folded') });
+        assert.ok(!res.error, res.error);
+        const wire = smtp.received.at(-1);
+        assert.deepEqual(wire.envelope.rcptTo.map((r) => r.address), ['a@example.com', 'c@example.com', 'b1@example.com', 'b2@example.com']);
+        assert.doesNotMatch(wire.raw, /b[12]@example\.com|^Bcc/im, 'both lines of the folded Bcc are gone');
+        assert.ok((await simpleParser(wire.raw)).date.getTime() >= started, 'Date is the send time, not the saved one');
+        assert.equal(withoutFields(wire.raw, ['Date']), withoutFields(raw, ['Date', 'Bcc']));
+
+        // No Date: one is added first. Two Date fields: they become one.
+        for (const [subject, dates] of [['undated', ''], ['twice dated', 'Date: Mon, 01 Jan 2024 00:00:00 +0000\r\n'.repeat(2)]]) {
+          const plain = `To: a@example.com\r\nSubject: ${subject}\r\n${dates}\r\nbody\r\n`;
+          await appendRaw(port, L.drafts, plain);
+          assert.ok(!(await call(client, 'send_draft', { uid: await draftUid(subject) })).error, subject);
+          const sent = smtp.received.at(-1).raw;
+          assert.equal((sent.match(/^Date:/gim) || []).length, 1, `${subject}: one Date`);
+          if (!dates) assert.match(sent, /^Date: /, 'added first');
+          assert.equal(withoutFields(sent, ['Date']), withoutFields(plain, ['Date']), subject);
+        }
+      });
+
+      it('refuses a missing UID, a draft without recipients, a \\Deleted draft and an oversized draft, sending nothing', async () => {
+        const before = smtp.received.length;
+        assert.match((await call(client, 'send_draft', { uid: 99999 })).error, /No message with UID 99999/);
+        assert.match((await call(client, 'send_draft', { uid: '1:*' })).error, /single positive integer/);
+        await appendRaw(port, L.drafts, 'From: me@example.com\r\nSubject: nobody\r\nTo: undisclosed-recipients:;\r\n\r\nx\r\n');
+        const nobody = await draftUid('nobody');
+        assert.match((await call(client, 'send_draft', { uid: nobody })).error, /no recipients/);
+        await appendRaw(port, L.drafts, 'To: a@example.com\r\nSubject: binned\r\n\r\nx\r\n', ['\\Draft', '\\Deleted']);
+        assert.match((await call(client, 'send_draft', { uid: await draftUid('binned') })).error, /flagged \\Deleted/);
+        await appendRaw(port, L.drafts, `To: a@example.com\r\nSubject: huge draft\r\n\r\n${'x'.repeat(25 * 1024 * 1024)}\r\n`);
+        assert.match((await call(client, 'send_draft', { uid: await draftUid('huge draft') })).error, /at most 26214400 bytes \(25 MiB\)/);
+        assert.equal(smtp.received.length, before, 'nothing sent');
+        const kept = (await inspect(port, L.drafts)).find((m) => m.uid === nobody);
+        assert.ok(kept && !kept.flags.includes('\\Deleted'), 'a refused draft is untouched');
+      });
+
+      it('sends a draft once when two send_draft calls for it run at the same time', async () => {
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'twice at once', body: 'x' });
+        const uid = await draftUid('twice at once');
+        const before = smtp.received.length;
+        const results = await Promise.all([call(client, 'send_draft', { uid }), call(client, 'send_draft', { uid })]);
+        assert.equal(smtp.received.length, before + 1, 'one message on the wire');
+        assert.equal(results.filter((r) => r.sent === true).length, 1);
+        assert.match(results.find((r) => r.error).error, /already being sent by another send_draft call/);
+      });
+
+      it('leaves the draft untouched when the SMTP server refuses the message', async () => {
+        const refusing = await startSmtp({ rejectData: true });
+        const c = await connectMcp(
+          envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(refusing.port), SMTP_SECURE: 'false' })
+        );
+        try {
+          await call(c, 'create_draft', { to: 'a@example.com', subject: 'refused send', body: 'x' });
+          const uid = await draftUid('refused send');
+          const res = await call(c, 'send_draft', { uid });
+          assert.match(res.error, /Message refused/);
+          const left = (await inspect(port, L.drafts)).find((m) => m.uid === uid);
+          assert.ok(left && !left.flags.includes('\\Deleted'), 'still in Drafts, unflagged');
+          assert.ok(!(await inspect(port, L.sent)).some((m) => m.parsed.subject === 'refused send'), 'no Sent copy');
+        } finally {
+          await c.close();
+          await new Promise((resolve) => refusing.server.close(resolve));
+        }
+      });
+    });
   });
 }
+
+describe('send_draft after the send', () => {
+  const run = async (plugins, test, { mutate } = {}) => {
+    const imap = await startImap('gmail', plugins);
+    const port = imap.address().port;
+    const smtp = await startSmtp({ onMessage: () => mutate?.(imap) });
+    const mcp = await connectMcp(
+      envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
+    );
+    try {
+      await call(mcp, 'create_draft', { to: 'a@example.com', subject: 'partial', body: 'x' });
+      const uid = (await call(mcp, 'list_drafts')).messages.find((m) => m.subject === 'partial').uid;
+      const res = await call(mcp, 'send_draft', { uid });
+      assert.ok(!res.error, res.error);
+      assert.equal(res.sent, true, 'sent stays true: the message went out');
+      assert.equal(smtp.received.length, 1);
+      await test(res, (await inspect(port, LAYOUTS.gmail.drafts)).find((m) => m.uid === uid));
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => smtp.server.close(resolve));
+      await new Promise((resolve) => imap.close(resolve));
+    }
+  };
+
+  it('reports a failed Sent copy as partial, and still removes the draft', async () => {
+    await run([refuse('APPEND', (data) => /Sent Mail/.test(data))], (res, left) => {
+      assert.equal(res.partial, true);
+      assert.match(res.sent_copy, /^failed: /);
+      assert.equal(res.draft, 'removed');
+      assert.equal(left, undefined);
+    });
+  });
+
+  it('reports a draft the server would not flag as partial, "do not retry"', async () => {
+    await run([refuse('UID STORE', (data) => /\\Deleted/i.test(data))], (res, left) => {
+      assert.equal(res.partial, true);
+      assert.equal(res.sent_copy, `saved to "${LAYOUTS.gmail.sent}"`);
+      assert.match(res.draft, /^not removed: .*do not retry: it was sent/);
+      assert.ok(left && !left.flags.includes('\\Deleted'));
+    });
+  });
+
+  it('does not remove a UID whose folder changed UIDVALIDITY during the send', async () => {
+    const mutate = (imap) => {
+      imap.getMailbox(LAYOUTS.gmail.drafts).uidvalidity += 1000;
+    };
+    await run([], (res, left) => {
+      assert.equal(res.partial, true);
+      assert.match(res.draft, /^not removed: the UIDVALIDITY of ".*" changed.*do not retry/);
+      assert.ok(left && !left.flags.includes('\\Deleted'), 'nothing flagged under the new UIDVALIDITY');
+    }, { mutate });
+  });
+});
 
 describe('missing Drafts folder', () => {
   it('reports it instead of guessing a folder that does not exist', async () => {
@@ -553,14 +791,14 @@ describe('configuration', () => {
   });
   it('the tool schemas and descriptions state the bounds and results the code has', async () => {
     const { loadConfig: load, toolDefinitions } = await import('../server.js');
-    const tools = toolDefinitions(load({ ...base, ALLOW_PERMANENT_DELETE: 'true' }));
+    const tools = toolDefinitions(load({ ...base, ALLOW_PERMANENT_DELETE: 'true', ALLOW_SEND: 'true' }));
     const tool = (name) => tools.find((t) => t.name === name);
     for (const name of ['get_email', 'get_draft']) {
       const maxChars = tool(name).inputSchema.properties.max_chars;
       assert.deepEqual([maxChars.minimum, maxChars.maximum], [100, 100000], `${name}: the bounds the code enforces`);
       assert.match(tool(name).description, /_past_end\)? means the offset was at or past the end/);
     }
-    for (const name of ['move_email', 'delete_email', 'update_draft']) {
+    for (const name of ['move_email', 'delete_email', 'update_draft', 'send_draft']) {
       assert.match(tool(name).description, /partial: true.*do not retry/, `${name} says what partial means`);
     }
     const flaggedCause = /flagged \\Deleted rather than expunged: without UIDPLUS the only expunge would purge every \\Deleted message in the folder, and with UIDPLUS the server refused the one-message expunge/;
@@ -571,6 +809,11 @@ describe('configuration', () => {
     }
     assert.match(tool('update_draft').description, /updated: true with an old_draft of "flagged \\Deleted, not removed" means the old draft was/);
     assert.match(tool('update_draft').description, flaggedCause);
+    assert.deepEqual(tool('send_draft').annotations, { readOnlyHint: false, destructiveHint: true, openWorldHint: true });
+    assert.match(tool('send_draft').description, /sent: true with a draft of "flagged \\Deleted, not removed" means the draft was flagged/);
+    assert.match(tool('send_draft').description, /sends? .*exactly as saved/i);
+    assert.match(tool('send_draft').description, /cannot be undone/);
+    assert.match(tool('send_draft').description, /A draft larger than 25 MiB is refused before anything is sent/);
     assert.match(tool('delete_email').description, /permanent=true, remove it for good \(cannot be undone\): there is no copy in Trash/);
     assert.match(tool('delete_email').description, /\(source_message says what happened to the original\)/);
     assert.match(tool('delete_email').description, /With permanent=true.*deleted: false means nothing was removed.*partial: true/);
@@ -666,16 +909,6 @@ describe('a server that refuses to copy', () => {
 });
 
 describe('servers that refuse part of a move', () => {
-  const refuse = (command, when = () => true) => (server) => {
-    const original = server.getCommandHandler(command);
-    server.setCommandHandler(command, (connection, parsed, data, callback) => {
-      if (when(data)) {
-        connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'No' }] }, command, parsed, data);
-        return callback();
-      }
-      return original(connection, parsed, data, callback);
-    });
-  };
   const withServer = async (layout, plugins, run, env = {}) => {
     const server = await startImap(layout, plugins);
     const port = server.address().port;
