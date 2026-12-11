@@ -131,3 +131,11 @@ entries gain `index` (stable order) and `embedded: true` for embedded images.
 - M1: `server.js:648` `scanned` counts the requested UIDs, so one expunged between the SEARCH and the FETCH counts as scanned (it no longer exists, so not listing it is right); count `batch.length - rows.length` or word `scanned` as "asked for".
 - M3: `server.js` (search_emails description) and `README.md:170` say `structure_unavailable` appears only when some message had no structure, and write it `structure_unavailable: <n>`.
 - M4: `docs/backlog/specs/B6-listing-search.md` leftover nit N2 cites `server.js:1440`/`:1510` from f56c43f; the texts are now at `:1447`/`:1519`.
+
+#### Leftover nits (fix check 3)
+
+- P1: `test/server.test.js` (no-structure test) no fixture mixes messages with and without a structure, so the `structure_unavailable` count and "judged rows are still listed" are pinned only for all-or-none; add a storage where some FETCH rows lose BODYSTRUCTURE (it also closes N3). The step-3 M2 row covers only the absent-when-complete half.
+- P2: `test/server.test.js:1318` the second M2 assertion is in the all-folders merge test, not the scan-cap test (`:1267`); add it there too.
+- P3: the M3 leftover nit describes wording that `server.js:1472-1473` and `README.md:170` don't have yet (no colon, no "when there are any").
+- P4: `test/server.test.js:1318` `assert.equal(files.structure_unavailable, undefined)` has no failure message.
+- P5: PR #7's body gives only the pre-fix base counts (25 fail / 108 pass of 133).
