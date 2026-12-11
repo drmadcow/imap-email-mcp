@@ -7,7 +7,8 @@
  * - Email content is untrusted input to the model. Anything that cannot be undone or that sends
  *   data out of the mailbox (send_email, send_draft, permanent delete) is off unless the operator enables it.
  * - Every UID is validated as a single positive integer, so a value like "1:*" (IMAP for
- *   "every message") can never reach a STORE, MOVE or EXPUNGE.
+ *   "every message") can never reach a STORE, MOVE or EXPUNGE. mark_email and move_email also take a list (uids):
+ *   each entry is validated the same way, and the change is made one UID at a time.
  * - Nothing expunges messages other than the one named: permanent removal uses UID EXPUNGE
  *   (UIDPLUS) or is refused.
  * - Messages are built with nodemailer's MailComposer, which encodes headers, so CR/LF in a
@@ -188,6 +189,27 @@ export function parseUid(value, field = 'uid') {
     throw new InputError(`${field} must be a single positive integer UID (got ${JSON.stringify(value)})`);
   }
   return n;
+}
+
+/** The most UIDs one mark_email or move_email call takes in uids. */
+const MAX_BULK = 200;
+
+/**
+ * mark_email's and move_email's target: exactly one of uid (returned as { uid }) and uids (returned as { uids }).
+ * uids is a list of 1 to MAX_BULK entries, counted as given; each entry passes parseUid on its own (the error names
+ * its position), and duplicates are dropped, keeping the order of first appearance. A uid or uids of null counts as
+ * not given.
+ */
+function parseUidTarget(args) {
+  const given = (key) => args[key] !== undefined && args[key] !== null;
+  if (given('uid') && given('uids')) throw new InputError('Give uid or uids, not both');
+  if (given('uid')) return { uid: parseUid(args.uid) };
+  if (!given('uids')) throw new InputError('Give uid (one message) or uids (a list of up to ' + MAX_BULK + ')');
+  if (!Array.isArray(args.uids)) throw new InputError('uids must be a list of UIDs');
+  if (args.uids.length < 1 || args.uids.length > MAX_BULK) {
+    throw new InputError(`uids must have 1 to ${MAX_BULK} entries (got ${args.uids.length})`);
+  }
+  return { uids: [...new Set(args.uids.map((v, i) => parseUid(v, `uids[${i}]`)))] };
 }
 
 function parseFolder(value, fallback, field = 'folder') {
@@ -938,7 +960,11 @@ async function moveOne(client, uid, target) {
   }
   const res = await client.messageCopy(String(uid), target, { uid: true });
   if (!res) {
-    throw new Error(`Server refused to ${triedMove ? 'move or copy' : 'copy'} UID ${uid} to "${target}"; nothing changed`);
+    // unchanged: a bulk move reports this UID as failed and goes on with the next
+    throw Object.assign(
+      new Error(`Server refused to ${triedMove ? 'move or copy' : 'copy'} UID ${uid} to "${target}"; nothing changed`),
+      { unchanged: true }
+    );
   }
   // The copy exists now: removeOne reports a refusal instead of throwing, so a retry can't duplicate the message.
   return { newUid: res.uidMap?.get?.(uid) || null, original: await removeOne(client, uid) };
@@ -948,6 +974,69 @@ async function moveOne(client, uid, target) {
 async function assertExists(client, uid, folder) {
   const found = await searchUids(client, { uid: String(uid) }, folder);
   if (!found.includes(uid)) throw new InputError(`No message with UID ${uid} in "${folder}"`);
+}
+
+/**
+ * The bulk form's existence check: one UID SEARCH for the listed UIDs, each already through parseUid, so the set is
+ * only those integers joined by commas. Only listed UIDs are taken from the answer. Returns the listed UIDs that are
+ * in the folder and those that aren't, each in the order given; none found is an error.
+ */
+async function partitionExisting(client, uids, folder) {
+  const found = new Set(await searchUids(client, { uid: uids.join(',') }, folder));
+  const present = uids.filter((uid) => found.has(uid));
+  if (!present.length) throw new InputError(`None of the listed UIDs is in "${folder}" (${uids.join(', ')})`);
+  return { present, notFound: uids.filter((uid) => !found.has(uid)) };
+}
+
+/**
+ * move_email with uids: one existence check, then moveOne for each UID found, so every MOVE, COPY, STORE and
+ * EXPUNGE names one validated UID and each message's outcome is its own. A UID whose original is still in the source
+ * folder after the copy is partial (do not retry it); one the server refused (moveOne's "nothing changed") is failed
+ * and the rest go on. Any other error, or a connection lost, stops the run: that UID is failed with its state
+ * unknown, and the UIDs after it are not_attempted.
+ */
+async function moveMany(client, uids, source, target) {
+  await client.mailboxOpen(source);
+  const { present, notFound } = await partitionExisting(client, uids, source);
+  const moved = [];
+  const partialUids = [];
+  const failed = {};
+  const newUids = {};
+  const sourceMessage = {};
+  let notAttempted = [];
+  for (const [i, uid] of present.entries()) {
+    if (!client.usable) {
+      notAttempted = present.slice(i);
+      break;
+    }
+    let res;
+    try {
+      res = await moveOne(client, uid, target);
+    } catch (err) {
+      // "nothing changed" is only sure while the connection is up: a refusal read off a dropped one may not be one
+      if (err.unchanged && client.usable) {
+        failed[uid] = err.message;
+        continue;
+      }
+      failed[uid] = `${err.message} (its state is unknown: check both folders before retrying)`;
+      notAttempted = present.slice(i + 1);
+      break;
+    }
+    (res.original === 'not-flagged' ? partialUids : moved).push(uid);
+    if (res.newUid) newUids[uid] = res.newUid;
+    sourceMessage[uid] = SOURCE_MESSAGES[res.original];
+  }
+  return {
+    moved,
+    ...(partialUids.length ? { partial: true, partial_uids: partialUids } : {}),
+    not_found: notFound,
+    ...(Object.keys(failed).length ? { failed } : {}),
+    ...(notAttempted.length ? { not_attempted: notAttempted } : {}),
+    from: source,
+    to: target,
+    new_uids: Object.keys(newUids).length ? newUids : null,
+    source_message: sourceMessage,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,6 +1434,14 @@ const uidProp = (description = 'Message UID (a single number from list_emails or
   minimum: 1,
   description,
 });
+/** mark_email's and move_email's list of UIDs, the alternative to uid. */
+const uidsProp = (verb) => ({
+  type: 'array',
+  items: { type: 'integer', minimum: 1 },
+  minItems: 1,
+  maxItems: MAX_BULK,
+  description: `UIDs to ${verb}, each a single number (up to ${MAX_BULK}; duplicates count once); or give uid`,
+});
 const folderProp = (description = 'Folder path as shown by list_folders (default: INBOX)') => ({
   type: 'string',
   description,
@@ -1556,32 +1653,42 @@ export function toolDefinitions(config) {
     {
       name: 'move_email',
       description:
-        'Move one email to another folder (archive, junk, a custom folder).' +
+        'Move one email (uid), or many (uids), to another folder (archive, junk, a custom folder).' +
         flaggedHint('moved', ...SOURCE_FLAGGED) +
-        partialHint('moved is false: the email was copied to the target but is still in the source folder'),
+        partialHint('moved is false: the email was copied to the target but is still in the source folder') +
+        ` With uids (up to ${MAX_BULK}), each email is moved on its own and the result reports each UID: moved lists ` +
+        'the moved ones, not_found those not in the source folder (skipped), and source_message and new_uids are ' +
+        'keyed by UID. partial: true there means the UIDs in partial_uids were copied but are still in the source ' +
+        'folder: do not retry those; tell the user. failed gives the reason for each UID the server refused (nothing ' +
+        'changed for it), and not_attempted lists the UIDs left untouched because the connection was lost.',
       inputSchema: {
         type: 'object',
         properties: {
-          uid: uidProp(),
-          source_folder: folderProp('Folder the email is in now (default: INBOX)'),
+          uid: uidProp('Message UID (a single number from list_emails or search_emails); or give uids'),
+          uids: uidsProp('move'),
+          source_folder: folderProp('Folder the emails are in now (default: INBOX)'),
           target_folder: folderProp('Destination folder (see list_folders)'),
         },
-        required: ['uid', 'target_folder'],
+        required: ['target_folder'],
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     {
       name: 'mark_email',
-      description: 'Mark one email read/unread and/or flagged/unflagged.',
+      description:
+        'Mark one email (uid), or many (uids), read/unread and/or flagged/unflagged.' +
+        ` With uids (up to ${MAX_BULK}) the result lists updated, not_found (not in the folder, skipped) and, when ` +
+        'any, not_updated (the server refused a change for those; marking them again is safe), with ' +
+        'the flags_added and flags_removed.',
       inputSchema: {
         type: 'object',
         properties: {
-          uid: uidProp(),
+          uid: uidProp('Message UID (a single number from list_emails or search_emails); or give uids'),
+          uids: uidsProp('mark'),
           folder: folderProp(),
           seen: { type: 'boolean', description: 'true = read, false = unread' },
           flagged: { type: 'boolean', description: 'true = flagged/starred, false = not' },
         },
-        required: ['uid'],
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
@@ -1827,10 +1934,11 @@ export const handlers = {
   },
 
   async move_email(config, args) {
-    const uid = parseUid(args.uid);
+    const { uid, uids } = parseUidTarget(args);
     const source = parseFolder(args.source_folder, 'INBOX', 'source_folder');
     const target = parseFolder(args.target_folder, undefined, 'target_folder');
     if (source === target) throw new InputError('source_folder and target_folder are the same');
+    if (uids) return withImap(config, (client) => moveMany(client, uids, source, target));
     return withImap(config, async (client) => {
       await client.mailboxOpen(source);
       await assertExists(client, uid, source);
@@ -1849,20 +1957,40 @@ export const handlers = {
   },
 
   async mark_email(config, args) {
-    const uid = parseUid(args.uid);
+    const { uid, uids } = parseUidTarget(args);
     const folder = parseFolder(args.folder, 'INBOX');
     if (typeof args.seen !== 'boolean' && typeof args.flagged !== 'boolean') {
       throw new InputError('Give seen and/or flagged');
     }
+    const add = [];
+    const remove = [];
+    if (args.seen === true) add.push('\\Seen');
+    if (args.seen === false) remove.push('\\Seen');
+    if (args.flagged === true) add.push('\\Flagged');
+    if (args.flagged === false) remove.push('\\Flagged');
     return withImap(config, async (client) => {
       await client.mailboxOpen(folder);
+      if (uids) {
+        const { present, notFound } = await partitionExisting(client, uids, folder);
+        const updated = [];
+        const notUpdated = [];
+        // One message at a time, each a single validated UID: a refusal is known per message
+        for (const one of present) {
+          const done =
+            (!add.length || (await client.messageFlagsAdd(String(one), add, { uid: true }))) &&
+            (!remove.length || (await client.messageFlagsRemove(String(one), remove, { uid: true })));
+          (done ? updated : notUpdated).push(one);
+        }
+        return {
+          updated,
+          not_found: notFound,
+          ...(notUpdated.length ? { not_updated: notUpdated } : {}),
+          folder,
+          flags_added: add,
+          flags_removed: remove,
+        };
+      }
       await assertExists(client, uid, folder);
-      const add = [];
-      const remove = [];
-      if (args.seen === true) add.push('\\Seen');
-      if (args.seen === false) remove.push('\\Seen');
-      if (args.flagged === true) add.push('\\Flagged');
-      if (args.flagged === false) remove.push('\\Flagged');
       if (add.length) await client.messageFlagsAdd(String(uid), add, { uid: true });
       if (remove.length) await client.messageFlagsRemove(String(uid), remove, { uid: true });
       const msg = await client.fetchOne(String(uid), { uid: true, flags: true }, { uid: true });
