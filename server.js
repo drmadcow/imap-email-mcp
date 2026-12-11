@@ -391,6 +391,11 @@ const SOURCE_MESSAGES = {
   'not-flagged': 'still in the source folder: copied, but the server refused to flag the original as deleted (do not retry)',
 };
 
+/** What true with a "flagged \\Deleted …, not removed" source_message means, whatever the server advertises. */
+const flaggedHint = (flag) =>
+  ` ${flag}: true with a source_message of "flagged \\Deleted …, not removed" means the original couldn't be expunged ` +
+  "(the server has neither MOVE nor UIDPLUS, or refused the expunge); the user's mail client purges it later.";
+
 /** The tool descriptions' word on partial: true, the one outcome a retry would make worse. */
 const partialHint = (what) => ` If the result has partial: true, ${what}: do not retry; tell the user.`;
 
@@ -646,8 +651,7 @@ export function toolDefinitions(config) {
       name: 'move_email',
       description:
         'Move one email to another folder (archive, junk, a custom folder).' +
-        ' On a server without MOVE and UIDPLUS, moved: true means the original is flagged \\Deleted, and the user\'s mail ' +
-        'client purges it later (source_message says so).' +
+        flaggedHint('moved') +
         partialHint('moved is false: the email was copied to the target but is still in the source folder'),
       inputSchema: {
         type: 'object',
@@ -683,9 +687,8 @@ export function toolDefinitions(config) {
             'deleted: false means nothing was removed, and partial: true adds that it is flagged \\Deleted for the ' +
             "user's mail client to purge: do not retry."
           : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.') +
-        ' On a server without MOVE and UIDPLUS, deleted: true means the original is flagged \\Deleted, and the user\'s mail ' +
-        'client purges it later (source_message says so).' +
-        partialHint('deleted is false: the email was copied to Trash but is still in its folder'),
+        flaggedHint('deleted') +
+        partialHint('deleted is false: the email is still in its folder (source_message says whether a copy is in Trash)'),
       inputSchema: {
         type: 'object',
         properties: {

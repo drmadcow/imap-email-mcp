@@ -530,7 +530,7 @@ describe('configuration', () => {
       assert.match(tool(name).description, /partial: true.*do not retry/, `${name} says what partial means`);
     }
     for (const name of ['move_email', 'delete_email']) {
-      assert.match(tool(name).description, /without MOVE and UIDPLUS.*flagged \\Deleted/, `${name}: what true means there`);
+      assert.match(tool(name).description, /true with a source_message of "flagged \\Deleted …, not removed" means the original couldn't be expunged/, `${name}: what true means there`);
     }
     assert.match(tool('delete_email').description, /With permanent=true.*deleted: false means nothing was removed.*partial: true/);
     const offTools = toolDefinitions(load(base));
@@ -635,10 +635,10 @@ describe('servers that refuse part of a move', () => {
       return original(connection, parsed, data, callback);
     });
   };
-  const withServer = async (layout, plugins, run) => {
+  const withServer = async (layout, plugins, run, env = {}) => {
     const server = await startImap(layout, plugins);
     const port = server.address().port;
-    const mcp = await connectMcp(envFor(port));
+    const mcp = await connectMcp(envFor(port, env));
     try {
       await run(mcp, port);
     } finally {
@@ -684,5 +684,28 @@ describe('servers that refuse part of a move', () => {
       assert.equal(updated.updated, true);
       assert.match(updated.old_draft, /flagged \\Deleted, not removed/);
     });
+  });
+
+  it('a refused expunge or flag during a permanent delete reports deleted: false, partial only when flagged', async () => {
+    const permanent = { ALLOW_PERMANENT_DELETE: 'true' };
+    await withServer('gmail', [refuse('UID EXPUNGE')], async (mcp, port) => {
+      const res = await call(mcp, 'delete_email', { uid: 13, permanent: true });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.deleted, res.partial, res.permanent], [false, true, true]);
+      assert.match(res.source_message, /flagged \\Deleted but not removed.*do not retry/);
+      const inbox = await inspect(port, 'INBOX');
+      assert.ok(inbox.find((m) => m.uid === 13).flags.includes('\\Deleted'), 'still there, flagged');
+      assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
+    }, permanent);
+    await withServer('gmail', [refuse('UID STORE', (data) => /\\Deleted/i.test(data))], async (mcp, port) => {
+      const res = await call(mcp, 'delete_email', { uid: 13, permanent: true });
+      assert.ok(!res.error, res.error);
+      assert.equal(res.deleted, false);
+      assert.equal(res.partial, undefined, 'nothing changed, so not partial');
+      assert.match(res.source_message, /unchanged/);
+      const inbox = await inspect(port, 'INBOX');
+      assert.ok(!inbox.find((m) => m.uid === 13).flags.includes('\\Deleted'), 'still there, unflagged');
+      assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
+    }, permanent);
   });
 });
