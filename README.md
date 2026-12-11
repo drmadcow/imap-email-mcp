@@ -6,6 +6,18 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that p
 
 > **Safe by default:** sending mail and permanent deletion are off until you turn them on (`ALLOW_SEND`, `ALLOW_PERMANENT_DELETE`). An AI assistant that reads your email also reads text written by strangers, and that text can try to instruct it. Keep send/delete behind your MCP client's approval prompt even when enabled.
 
+## Trust, but verify
+
+An MCP server or plugin runs on your computer with your permissions, and this one also holds your email password. Don't install it, or any other MCP server, plugin or skill, on trust alone: not because it has stars, is on npm, or is listed in a directory. That includes this project.
+
+Before installing, have Claude review the code. For example, in Claude Code:
+
+> Review https://github.com/drmadcow/imap-email-mcp before I install it. Check what it sends where, what it can do to my mailbox and files, whether email content could trick you into harmful actions, and whether its dependencies have known vulnerabilities.
+
+A good review reads the actual source rather than the README. It should also confirm that what you're about to run is that same code. A package published to npm can differ from its GitHub repository, and the original `imap-email-mcp` on npm is not this fork. Re-check after updates, because a server you reviewed once can change.
+
+The review that produced this fork found a delete that could empty a whole folder, header injection, and 20+ known vulnerabilities in its dependencies. None of these were visible from the README.
+
 ## Quick Start
 
 Clone and install once:
