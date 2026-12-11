@@ -97,8 +97,8 @@ export function validateConfig(config) {
   if (!config.imap.pass) missing.push('IMAP_PASSWORD');
   const problems = missing.length ? [`Missing required environment variables: ${missing.join(', ')}`] : [];
   problems.push(...(config.invalid || []));
-  if (config.maxBodyChars > MAX_CHARS_CEILING) {
-    problems.push(`MAX_BODY_CHARS must be at most ${MAX_CHARS_CEILING} (got ${config.maxBodyChars})`);
+  if (config.maxBodyChars < MIN_CHARS || config.maxBodyChars > MAX_CHARS_CEILING) {
+    problems.push(`MAX_BODY_CHARS must be from ${MIN_CHARS} to ${MAX_CHARS_CEILING} (got ${config.maxBodyChars})`);
   }
   if (!['auto', 'true', 'false'].includes(config.saveSent)) {
     problems.push(`SMTP_SAVE_SENT must be auto, true or false (got "${config.saveSent}")`);
@@ -139,6 +139,7 @@ function parseLimit(value) {
   return Math.min(Math.floor(n), MAX_LIMIT);
 }
 
+const MIN_CHARS = 100;
 const MAX_CHARS_CEILING = 100000;
 const MAX_OFFSET = 1000000000;
 
@@ -150,11 +151,11 @@ function parseWholeNumber(value, field, min, max = Number.MAX_SAFE_INTEGER) {
   return n;
 }
 
-/** max_chars, offset and html_offset for get_email/get_draft: validated; max_chars capped at 100,000. */
+/** max_chars, offset and html_offset for get_email/get_draft: validated; max_chars from 100 to 100,000. */
 function parseWindow(config, args) {
   const given = (key) => args[key] !== undefined && args[key] !== null;
   const maxChars = given('max_chars')
-    ? Math.min(parseWholeNumber(args.max_chars, 'max_chars', 100, MAX_OFFSET), MAX_CHARS_CEILING)
+    ? parseWholeNumber(args.max_chars, 'max_chars', MIN_CHARS, MAX_CHARS_CEILING)
     : config.maxBodyChars;
   const offset = given('offset') ? parseWholeNumber(args.offset, 'offset', 0, MAX_OFFSET) : 0;
   const htmlOffset = given('html_offset') ? parseWholeNumber(args.html_offset, 'html_offset', 0, MAX_OFFSET) : 0;
@@ -357,33 +358,41 @@ async function removeOne(client, uid) {
   if (hasCap(client, 'UIDPLUS')) {
     const ok = await client.messageDelete(String(uid), { uid: true });
     if (!ok) throw new Error(`Server refused to delete UID ${uid}`);
-    return 'expunged';
+    return 'removed';
   }
   const ok = await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true });
   return ok ? 'flagged-deleted' : 'not-flagged';
 }
 
-const SOURCE_NOT_FLAGGED =
-  'still in the source folder: copied, but the server refused to flag the original as deleted (do not retry)';
-const SOURCE_FLAGGED =
-  'flagged \\Deleted in the source folder (the server lacks MOVE and UIDPLUS; your mail client will purge it)';
+/** move_email's and delete_email's source_message for each state moveOne returns. */
+const SOURCE_MESSAGES = {
+  removed: 'removed',
+  'flagged-deleted': 'flagged \\Deleted in the source folder (the server lacks MOVE and UIDPLUS; your mail client will purge it)',
+  'not-flagged': 'still in the source folder: copied, but the server refused to flag the original as deleted (do not retry)',
+};
+
+/** The tool descriptions' word on partial: true, the one outcome a retry would make worse. */
+const partialHint = (what) => ` If the result has partial: true, ${what}: do not retry; tell the user.`;
 
 /**
  * Move one message. With MOVE (or COPY + UID EXPUNGE under UIDPLUS) the source copy is gone.
  * Without either, the message is copied and the source only flagged \Deleted: a plain EXPUNGE
  * would also purge every other \Deleted message in the folder.
+ * UID COPY and UID STORE are core IMAP4rev1 (RFC 3501 §6.4.8), not UIDPLUS: RFC 4315 adds only
+ * UID EXPUNGE and the APPENDUID/COPYUID response codes, so this fallback needs no extension.
+ * Returns the new UID (null without COPYUID) and the original's state, as removeOne names it.
  */
 async function moveOne(client, uid, target) {
   if (hasCap(client, 'MOVE') || hasCap(client, 'UIDPLUS')) {
     const res = await client.messageMove(String(uid), target, { uid: true });
     if (!res) throw new Error(`Server refused to move UID ${uid} to "${target}"`);
-    return { newUid: res.uidMap?.get?.(uid) || null, source: 'removed' };
+    return { newUid: res.uidMap?.get?.(uid) || null, original: 'removed' };
   }
   const res = await client.messageCopy(String(uid), target, { uid: true });
   if (!res) throw new Error(`Server refused to copy UID ${uid} to "${target}"; nothing changed`);
   // The copy exists now. A refused flag is reported, not thrown, so a retry can't duplicate the message.
   const flagged = await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true });
-  return { newUid: res.uidMap?.get?.(uid) || null, source: flagged ? SOURCE_FLAGGED : SOURCE_NOT_FLAGGED };
+  return { newUid: res.uidMap?.get?.(uid) || null, original: flagged ? 'flagged-deleted' : 'not-flagged' };
 }
 
 /** STORE and MOVE on a missing UID succeed silently, so every mutating tool checks first. */
@@ -479,7 +488,7 @@ const limitProp = { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description
 const windowProps = (config) => ({
   max_chars: {
     type: 'integer',
-    minimum: 100,
+    minimum: MIN_CHARS,
     maximum: MAX_CHARS_CEILING,
     description: `Characters of text, and of HTML, to return (default ${config.maxBodyChars}, max ${MAX_CHARS_CEILING})`,
   },
@@ -538,6 +547,7 @@ export function toolDefinitions(config) {
         'Read one email by UID: headers, plain text and attachment names. Long bodies come in windows of max_chars: ' +
         'when text_truncated is true, call again with offset = text_next_offset. With include_html the HTML is ' +
         'windowed separately (html_offset = html_next_offset), so a call returns up to max_chars of each. ' +
+        'text_past_end (or html_past_end) means the offset was at or past the end: the body is text_total_chars long. ' +
         'Does not mark it as read.' + UNTRUSTED,
       inputSchema: {
         type: 'object',
@@ -581,7 +591,7 @@ export function toolDefinitions(config) {
       name: 'get_draft',
       description:
         'Read one draft by UID, including its HTML body. Long bodies come in windows, as in get_email ' +
-        '(offset for the text, html_offset for the HTML).',
+        '(offset for the text, html_offset for the HTML; *_past_end means the offset was past the end).',
       inputSchema: {
         type: 'object',
         properties: { uid: uidProp('Draft UID (from list_drafts)'), ...windowProps(config) },
@@ -597,7 +607,9 @@ export function toolDefinitions(config) {
     },
     {
       name: 'update_draft',
-      description: 'Replace a draft. Fields you leave out keep their current values. The new version is saved before the old one is removed.',
+      description:
+        'Replace a draft. Fields you leave out keep their current values. The new version is saved before the old one is removed.' +
+        partialHint('the new version was saved but the old one is still in Drafts'),
       inputSchema: {
         type: 'object',
         properties: { uid: uidProp('UID of the draft to replace (from list_drafts)'), ...composeProps },
@@ -608,7 +620,9 @@ export function toolDefinitions(config) {
     },
     {
       name: 'move_email',
-      description: 'Move one email to another folder (archive, junk, a custom folder).',
+      description:
+        'Move one email to another folder (archive, junk, a custom folder).' +
+        partialHint('moved is false: the email was copied to the target but is still in the source folder'),
       inputSchema: {
         type: 'object',
         properties: {
@@ -637,9 +651,11 @@ export function toolDefinitions(config) {
     },
     {
       name: 'delete_email',
-      description: config.allowPermanentDelete
-        ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone).'
-        : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.',
+      description:
+        (config.allowPermanentDelete
+          ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone).'
+          : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.') +
+        partialHint('deleted is false: the email was copied to Trash but is still in its folder'),
       inputSchema: {
         type: 'object',
         properties: {
@@ -797,13 +813,15 @@ export const handlers = {
       const res = await client.append(folder, raw, ['\\Draft', '\\Seen'], mail.date);
       if (!res) throw new Error(`Server refused to save the new draft in "${folder}"; the old draft is unchanged`);
       const removed = await removeOne(client, uid);
+      // updated stays true: the new version is saved, and a retry would only add a third copy
       return {
         updated: true,
+        ...(removed === 'not-flagged' ? { partial: true } : {}),
         folder,
         new_uid: res.uid ?? null,
         old_uid: uid,
         old_draft: {
-          expunged: 'removed',
+          removed: 'removed',
           'flagged-deleted': 'flagged \\Deleted (server lacks UIDPLUS; your mail client will purge it)',
           'not-flagged': 'still in Drafts: the new version was saved, but the server refused to flag the old one (do not retry)',
         }[removed],
@@ -820,7 +838,16 @@ export const handlers = {
       await client.mailboxOpen(source);
       await assertExists(client, uid, source);
       const moved = await moveOne(client, uid, target);
-      return { moved: true, uid, from: source, to: target, new_uid: moved.newUid, source_message: moved.source };
+      const partial = moved.original === 'not-flagged';
+      return {
+        moved: !partial,
+        ...(partial ? { partial: true } : {}),
+        uid,
+        from: source,
+        to: target,
+        new_uid: moved.newUid,
+        source_message: SOURCE_MESSAGES[moved.original],
+      };
     });
   },
 
@@ -862,7 +889,18 @@ export const handlers = {
             'This server lacks UIDPLUS, so permanent deletion would also purge other deleted messages. Refusing; move it to Trash instead.'
           );
         }
-        await removeOne(client, uid);
+        // The UIDPLUS check above means removeOne expunges; its other outcomes are still reported, so a change to
+        // either check can't turn into a "deleted" for a message that is still in the folder.
+        const removed = await removeOne(client, uid);
+        if (removed !== 'removed') {
+          return {
+            deleted: false,
+            permanent: true,
+            uid,
+            folder,
+            message: removed === 'flagged-deleted' ? 'only flagged \\Deleted, not removed' : 'unchanged: the server refused to flag it',
+          };
+        }
         return { deleted: true, permanent: true, uid, folder };
       }
       const trash = await requireSpecialFolder(client, config, 'trash');
@@ -873,14 +911,16 @@ export const handlers = {
         );
       }
       const moved = await moveOne(client, uid, trash);
+      const partial = moved.original === 'not-flagged';
       return {
-        deleted: true,
+        deleted: !partial,
+        ...(partial ? { partial: true } : {}),
         permanent: false,
         uid,
         folder,
         moved_to: trash,
         new_uid: moved.newUid,
-        source_message: moved.source,
+        source_message: SOURCE_MESSAGES[moved.original],
       };
     });
   },

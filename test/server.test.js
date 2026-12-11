@@ -209,6 +209,14 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.ok(names.includes('create_draft'));
       const del = tools.find((t) => t.name === 'delete_email');
       assert.equal(del.inputSchema.properties.permanent, undefined);
+      const tool = (name) => tools.find((t) => t.name === name);
+      const maxChars = tool('get_email').inputSchema.properties.max_chars;
+      assert.deepEqual([maxChars.minimum, maxChars.maximum], [100, 100000], 'the schema states the bounds the code enforces');
+      assert.match(tool('get_email').description, /text_past_end/);
+      assert.match(tool('get_draft').description, /_past_end/);
+      for (const name of ['move_email', 'delete_email', 'update_draft']) {
+        assert.match(tool(name).description, /partial: true.*do not retry/, `${name} says what partial means`);
+      }
       const res = await call(mcp, 'send_email', { to: 'x@example.com', subject: 's', body: 'b' });
       assert.match(res.error, /Sending is disabled/);
     });
@@ -281,8 +289,12 @@ for (const layout of Object.keys(LAYOUTS)) {
       const second = await call(mcp, 'get_email', { uid: 4, max_chars: 200, offset: first.text_next_offset });
       assert.equal(second.text_offset, 200);
       assert.equal(first.text + second.text, (await call(mcp, 'get_email', { uid: 4, max_chars: 400 })).text);
-      const huge = await call(mcp, 'get_email', { folder: L.odd, uid: 3, max_chars: 1000000000 });
-      assert.equal(huge.text.length, 100000, 'capped at the ceiling');
+      for (const max_chars of [100001, 1000000000]) {
+        const over = await call(mcp, 'get_email', { folder: L.odd, uid: 3, max_chars });
+        assert.match(over.error, /max_chars must be a whole number from 100 to 100000/, 'refused, as the schema says');
+      }
+      const huge = await call(mcp, 'get_email', { folder: L.odd, uid: 3, max_chars: 100000 });
+      assert.equal(huge.text.length, 100000, 'the ceiling itself is allowed');
       assert.equal(huge.text_total_chars, 120000);
       const tail = await call(mcp, 'get_email', { folder: L.odd, uid: 3, max_chars: 100000, offset: huge.text_next_offset });
       assert.equal(tail.text.length, 20000);
@@ -384,6 +396,7 @@ for (const layout of Object.keys(LAYOUTS)) {
       it('move_email and delete_email move one message without purging others', async () => {
         const moved = await call(mcp, 'move_email', { uid: 9, target_folder: 'Archive' });
         assert.equal(moved.moved, true);
+        assert.equal(moved.partial, undefined);
         assert.equal(moved.source_message, 'removed');
         const archived = (await inspect(port, L.archive)).find((m) => m.uid === moved.new_uid);
         assert.equal(archived?.parsed.subject, 'Message 9', 'new_uid is the message in the target folder');
@@ -402,6 +415,7 @@ for (const layout of Object.keys(LAYOUTS)) {
         const client = await connectMcp(envFor(port, { ALLOW_PERMANENT_DELETE: 'true' }));
         const res = await call(client, 'delete_email', { uid: 13, permanent: true });
         assert.equal(res.permanent, true);
+        assert.equal(res.deleted, true);
         const inbox = await inspect(port, 'INBOX');
         assert.ok(!inbox.some((m) => m.uid === 13));
         assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
@@ -410,10 +424,14 @@ for (const layout of Object.keys(LAYOUTS)) {
     } else {
       it('without MOVE/UIDPLUS, move and delete copy and only flag the original (no purge)', async () => {
         const moved = await call(mcp, 'move_email', { uid: 9, target_folder: L.archive });
+        assert.equal(moved.moved, true, 'flagged \\Deleted is a completed move on these servers');
+        assert.equal(moved.partial, undefined);
         assert.match(moved.source_message, /flagged \\Deleted/);
         const del = await call(mcp, 'delete_email', { uid: 11 });
         assert.equal(del.moved_to, L.trash);
         assert.match(del.source_message, /flagged \\Deleted/);
+        assert.equal(del.deleted, true);
+        assert.equal(del.partial, undefined);
         const inbox = await inspect(port, 'INBOX');
         assert.equal(inbox.length, 31, 'nothing purged');
         for (const uid of [9, 11]) assert.ok(inbox.find((m) => m.uid === uid).flags.includes('\\Deleted'));
@@ -503,7 +521,9 @@ describe('configuration', () => {
     assert.match(problems.join('\n'), /MAX_BODY_CHARS/);
     assert.match(problems.join('\n'), /IMAP_SOCKET_TIMEOUT/);
     assert.deepEqual(validateConfig(load(base)), []);
-    assert.match(validateConfig(load({ ...base, MAX_BODY_CHARS: '200000' })).join('\n'), /MAX_BODY_CHARS must be at most 100000/);
+    assert.match(validateConfig(load({ ...base, MAX_BODY_CHARS: '200000' })).join('\n'), /MAX_BODY_CHARS must be from 100 to 100000/);
+    assert.match(validateConfig(load({ ...base, MAX_BODY_CHARS: '1' })).join('\n'), /MAX_BODY_CHARS must be from 100 to 100000/);
+    assert.deepEqual(validateConfig(load({ ...base, MAX_BODY_CHARS: '100' })), []);
   });
   it('IMAP_CONNECTION_TIMEOUT wins over the old IMAP_AUTH_TIMEOUT name', async () => {
     const { loadConfig: load } = await import('../server.js');
@@ -529,6 +549,8 @@ describe('a server that refuses to flag messages \\Deleted', () => {
     const mcp = await connectMcp(envFor(port));
     const moved = await call(mcp, 'move_email', { uid: 9, target_folder: LAYOUTS.plain.archive });
     assert.ok(!moved.error, moved.error);
+    assert.equal(moved.moved, false, 'not "moved" while the original is still in the source folder');
+    assert.equal(moved.partial, true);
     assert.match(moved.source_message, /still in the source folder.*do not retry/);
     assert.ok(!(await inspect(port, 'INBOX')).find((m) => m.uid === 9).flags.includes('\\Deleted'));
     assert.ok((await inspect(port, LAYOUTS.plain.archive)).some((m) => m.parsed.subject === 'Message 9'));
@@ -536,7 +558,16 @@ describe('a server that refuses to flag messages \\Deleted', () => {
     const draft = (await call(mcp, 'list_drafts')).messages.find((m) => m.subject === 'keep me');
     const updated = await call(mcp, 'update_draft', { uid: draft.uid, body: 'two' });
     assert.ok(!updated.error, updated.error);
+    assert.equal(updated.updated, true, 'the new version was saved');
+    assert.equal(updated.partial, true);
     assert.match(updated.old_draft, /still in Drafts.*do not retry/);
+    const deleted = await call(mcp, 'delete_email', { uid: 8 });
+    assert.ok(!deleted.error, deleted.error);
+    assert.equal(deleted.deleted, false, 'not "deleted" while the email is still in INBOX');
+    assert.equal(deleted.partial, true);
+    assert.equal(deleted.moved_to, LAYOUTS.plain.trash);
+    assert.ok((await inspect(port, 'INBOX')).some((m) => m.uid === 8));
+    assert.ok((await inspect(port, LAYOUTS.plain.trash)).some((m) => m.parsed.subject === 'Message 8'));
     await mcp.close();
     await new Promise((resolve) => server.close(resolve));
   });
