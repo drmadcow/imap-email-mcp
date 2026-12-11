@@ -10,6 +10,25 @@ The safe way to let the assistant send: it writes a draft, the owner reviews it 
 - Read how `create_draft`/`update_draft` store drafts (`server.js`: `buildRaw`, `\Draft` flag, Drafts resolution) and
   how `send_email` sends and files the Sent copy; `send_draft` reuses those paths.
 
+**Step 0 findings (2026-12-11, build):**
+
+- `create_draft`/`update_draft` APPEND MailComposer output with `\Draft \Seen` to the resolved Drafts folder; a fetch
+  of the source returns those bytes. `send_email`'s Sent filing is now two helpers (`sentCopySkipped`, `appendSent`)
+  that both tools use; `send_email`'s behaviour is unchanged.
+- nodemailer with `raw` streams the bytes as given (no Date or Message-ID added), but its `info.messageId` is a
+  generated ID that isn't in the message. `message_id` is therefore the draft's own `Message-ID` (null if it has none).
+- Added within the goal, so a send can't go out twice or touch the wrong message:
+  - A draft flagged `\Deleted` is refused. Without UIDPLUS a sent draft is only flagged, and a retry would send it
+    again.
+  - The draft is removed in the same IMAP session, after Drafts is re-selected read-write, and only if its
+    UIDVALIDITY is unchanged since the fetch (otherwise `draft: "not removed: …"`).
+  - `partial: true` when the message was sent but the Sent copy failed or the draft is still in Drafts unflagged.
+  - The size is checked from RFC822.SIZE before the source is fetched, and again on the source.
+  - A draft with no `Date` gets one, first in the header; repeated `Date` fields become one.
+- The envelope sender is the first address `addressparser` finds in `EMAIL_FROM`. `MAX_SEND_BYTES` is 25 MiB
+  (26,214,400 bytes), defined here for B10 to reuse.
+- `.env.example` gets no new setting; its `ALLOW_SEND` comment now names `send_draft` too.
+
 ## Tool
 
 `send_draft { uid }` — listed only with `ALLOW_SEND=true` (D5); `annotations: { destructiveHint: true,

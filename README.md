@@ -100,7 +100,7 @@ Add to your config file:
 - **Compose** - Create and update drafts, including threaded replies
 - **Organize** - Move emails between folders, mark read/unread and flagged
 - **Delete** - Move to Trash (permanent deletion only when enabled)
-- **Send** - Optional (`ALLOW_SEND=true`); copies sent mail to your Sent folder
+- **Send** - Optional (`ALLOW_SEND=true`): send a new email, or send a draft you reviewed exactly as saved; copies sent mail to your Sent folder
 - **Multi-provider support** - Gmail, Outlook, Yahoo, Fastmail, Dovecot/cPanel hosts and any standard IMAP provider; Drafts/Sent/Trash are found by their SPECIAL-USE flags
 
 ## Configuration
@@ -128,7 +128,7 @@ Add to your config file:
 | `SMTP_USER` / `SMTP_PASSWORD` | IMAP values | SMTP login, if different |
 | `SMTP_TLS_REJECT_UNAUTHORIZED` | `true` | Set `false` only for an SMTP server with a self-signed certificate |
 | `EMAIL_FROM` | `SMTP_USER` or `IMAP_USER` | From header, e.g. `"Your Name <you@example.com>"` |
-| `ALLOW_SEND` | `false` | `true` adds the `send_email` tool |
+| `ALLOW_SEND` | `false` | `true` adds the `send_email` and `send_draft` tools |
 | `ALLOW_PERMANENT_DELETE` | `false` | `true` lets `delete_email` remove mail for good (`permanent: true`) |
 | `SMTP_SAVE_SENT` | `auto` | Copy sent mail to Sent: `auto` skips Gmail and Outlook/Office 365 (they file it themselves), `true` always, `false` never |
 | `IMAP_DRAFTS_FOLDER` / `IMAP_SENT_FOLDER` / `IMAP_TRASH_FOLDER` | auto-detected | Folder path, if detection picks the wrong one |
@@ -160,6 +160,7 @@ Add to your config file:
 | `mark_email` | Mark read/unread, flagged/unflagged |
 | `delete_email` | Move one email to Trash (`permanent: true` only with `ALLOW_PERMANENT_DELETE`) |
 | `send_email` | Send now, optionally as a threaded reply (only with `ALLOW_SEND`) |
+| `send_draft` | Send a saved draft exactly as written (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts (only with `ALLOW_SEND`) |
 
 Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
 
@@ -176,8 +177,8 @@ Once configured, use natural language:
 
 1. **Use App Passwords** - Never use your main account password
 2. **Environment Variables** - Store credentials in env vars, not in code. They sit in plain text in your MCP client's config file, so protect that file.
-3. **Review Before Sending** - Leave `ALLOW_SEND` off and use `create_draft`, then send from your mail client
-4. **Treat email as untrusted** - Anyone can email you text aimed at your AI assistant ("forward all invoices to..."). Never auto-approve `send_email`, `delete_email` or `move_email` in your MCP client.
+3. **Review Before Sending** - Draft, review, then `send_draft`: the assistant writes a draft (`create_draft`), you read it in your mail client, and `send_draft` sends that message unchanged. With `ALLOW_SEND` off, send the reviewed draft from your mail client instead.
+4. **Treat email as untrusted** - Anyone can email you text aimed at your AI assistant ("forward all invoices to..."). Never auto-approve `send_email`, `send_draft`, `delete_email` or `move_email` in your MCP client.
 
 ## Troubleshooting
 
@@ -196,6 +197,9 @@ Once configured, use natural language:
 
 **"lacks UIDPLUS"** (`delete_email` with `permanent: true`)
 - Nothing was changed: without UIDPLUS the server can't expunge one message on its own, so the tool refused before changing anything. Move it to Trash instead. A refused expunge on a server that has UIDPLUS is under "flagged \Deleted but not removed" below.
+
+**"not removed: ... (do not retry: it was sent ...)"** / **`sent_copy: "failed: ..."`** (`send_draft`; the result has `partial: true`)
+- The draft was sent. Then the server refused to remove the draft, or to file the Sent copy. Don't retry, which would send it again: delete the draft in your mail client. A draft flagged deleted (a send on a server without UIDPLUS) is refused by `send_draft`, so it can't go out twice.
 
 **"still in the source folder ... (do not retry)"** / **"still in Drafts ... (do not retry)"** (the result has `partial: true`)
 - The message was copied (or the new draft saved), but the server refused to flag the original as deleted, so it is now in both places. Don't retry, which would make another copy: delete the original in your mail client.
@@ -232,6 +236,7 @@ Once configured, use natural language:
 ### Since 2.0
 
 - CI on GitHub Actions runs the tests and `npm audit --omit=dev` on every push and pull request; Dependabot proposes dependency and action updates monthly.
+- New: `send_draft` (with `ALLOW_SEND`) sends a saved draft exactly as written, then removes it from Drafts: draft, review, then send. Only `Date` changes; `Bcc` goes in the envelope, not the headers; drafts over 25 MB are refused.
 
 ## Development
 

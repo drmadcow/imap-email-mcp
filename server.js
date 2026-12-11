@@ -5,7 +5,7 @@
  *
  * Safety model
  * - Email content is untrusted input to the model. Anything that cannot be undone or that sends
- *   data out of the mailbox (send_email, permanent delete) is off unless the operator enables it.
+ *   data out of the mailbox (send_email, send_draft, permanent delete) is off unless the operator enables it.
  * - Every UID is validated as a single positive integer, so a value like "1:*" (IMAP for
  *   "every message") can never reach a STORE, MOVE or EXPUNGE.
  * - Nothing expunges messages other than the one named: permanent removal uses UID EXPUNGE
@@ -24,11 +24,14 @@ import { hasCapability } from 'imapflow/lib/tools.js';
 import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer';
+import addressparser from 'nodemailer/lib/addressparser';
 
 export const VERSION = '2.0.0';
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
+/** The largest message send_draft sends: 25 MB, the limit most providers put on one message. */
+const MAX_SEND_BYTES = 25 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -404,6 +407,17 @@ const OLD_DRAFT_MESSAGES = {
   'not-flagged': 'still in Drafts: the new version was saved, but the server refused to flag the old one (do not retry)',
 };
 
+/**
+ * send_draft's draft for each state removeOne returns. The message is already sent, so the 'not-flagged' advice
+ * is never to retry: the draft would go out again.
+ */
+const SENT_DRAFT_MESSAGES = {
+  removed: 'removed',
+  'flagged-deleted': 'flagged \\Deleted, not removed (your mail client will purge it)',
+  'not-flagged': 'not removed: the server refused to flag it as deleted (do not retry: it was sent; delete the draft in your mail client)',
+};
+const draftNotRemoved = (why) => `not removed: ${why} (do not retry: it was sent; delete the draft in your mail client)`;
+
 /** The part of a result message a description quotes: the text before its parenthetical advice, " (…)". */
 const quotedKey = (message) => message.split(' (')[0];
 
@@ -518,6 +532,103 @@ function mailFromArgs(config, args, reply) {
 
 function providerSavesSent(host) {
   return /(^|\.)(gmail\.com|googlemail\.com|office365\.com|outlook\.com|hotmail\.com|live\.com)$/i.test(host || '');
+}
+
+/** Why sent mail isn't filed in Sent here (SMTP_SAVE_SENT, or a provider that files it itself), or null to file it. */
+function sentCopySkipped(config) {
+  const save = config.saveSent === 'true' || (config.saveSent === 'auto' && !providerSavesSent(config.smtp.host));
+  if (save) return null;
+  return config.saveSent === 'false' ? 'skipped (SMTP_SAVE_SENT=false)' : 'skipped (provider files sent mail itself)';
+}
+
+async function appendSent(client, config, raw, date) {
+  const sent = await requireSpecialFolder(client, config, 'sent');
+  await client.append(sent, raw, ['\\Seen'], date);
+  return `saved to "${sent}"`;
+}
+
+function smtpTransport(config) {
+  return nodemailer.createTransport({
+    host: config.smtp.host,
+    port: config.smtp.port,
+    secure: config.smtp.secure,
+    auth: { user: config.smtp.user, pass: config.smtp.pass },
+    tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
+  });
+}
+
+/** A Date header value as nodemailer writes one. */
+const dateValue = (date) => date.toUTCString().replace(/GMT/, '+0000');
+
+/**
+ * A stored message's header block (through the last header's line break) as latin1 text, and the rest (the blank
+ * line and the body) as the original bytes. latin1 maps each byte to one character, so the header text converts
+ * back to the same bytes.
+ */
+function splitHeaders(source) {
+  const text = source.toString('latin1');
+  if (/^\r?\n/.test(text)) return { header: '', rest: source };
+  const m = /\r?\n(\r?\n)/.exec(text);
+  if (!m) return { header: text, rest: Buffer.alloc(0) };
+  const end = m.index + m[0].length - m[1].length;
+  return { header: text.slice(0, end), rest: source.subarray(end) };
+}
+
+/** Header fields, each with its folded continuation lines and line breaks, in order. */
+function headerFields(header) {
+  const fields = [];
+  for (const line of header.split(/(?<=\n)/)) {
+    if (/^[ \t]/.test(line) && fields.length) fields[fields.length - 1] += line;
+    else if (line) fields.push(line);
+  }
+  return fields;
+}
+
+const fieldName = (field) => /^([^:\r\n]*):/.exec(field)?.[1].trim().toLowerCase();
+
+/**
+ * The stored draft as send_draft sends or files it: the Date field set to `date` (added first if there was none)
+ * and, unless keepBcc, every Bcc field removed with its folded lines. Every other header and the body are the
+ * stored bytes.
+ */
+function restamp(source, date, { keepBcc }) {
+  const { header, rest } = splitHeaders(source);
+  const newline = /\r?\n/.exec(header)?.[0] ?? '\r\n';
+  const out = [];
+  let dated = false;
+  for (const field of headerFields(header)) {
+    const name = fieldName(field);
+    if (name === 'bcc' && !keepBcc) continue;
+    if (name === 'date') {
+      if (!dated) out.push(`Date: ${dateValue(date)}${/\r?\n$/.exec(field)?.[0] ?? ''}`);
+      dated = true;
+      continue;
+    }
+    out.push(field);
+  }
+  if (!dated) out.unshift(`Date: ${dateValue(date)}${newline}`);
+  return Buffer.concat([Buffer.from(out.join(''), 'latin1'), rest]);
+}
+
+/** The envelope recipients of a parsed message: To, Cc and Bcc, groups expanded, deduped ignoring case. */
+function envelopeRecipients(parsed) {
+  const seen = new Map();
+  const walk = (list) => {
+    for (const a of list || []) {
+      if (a.group) walk(a.group);
+      else if (a.address && !seen.has(a.address.toLowerCase())) seen.set(a.address.toLowerCase(), a.address);
+    }
+  };
+  // mailparser gives one address object per header, or an array of them when a header repeats
+  for (const key of ['to', 'cc', 'bcc']) for (const obj of [].concat(parsed[key] || [])) walk(obj.value);
+  return [...seen.values()];
+}
+
+/** The envelope sender: the address in EMAIL_FROM (never a display name). */
+function envelopeSender(config) {
+  const first = addressparser(config.from || '', { flatten: true }).find((a) => a.address);
+  if (!first) throw new InputError('EMAIL_FROM has no address to send from');
+  return first.address;
 }
 
 // ---------------------------------------------------------------------------
@@ -735,6 +846,23 @@ export function toolDefinitions(config) {
       inputSchema: { type: 'object', properties: { ...composeProps, ...replyProps } },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     });
+    tools.push({
+      name: 'send_draft',
+      description:
+        'Send a saved draft immediately over SMTP, exactly as saved, then remove it from Drafts. This cannot be ' +
+        'undone: send only a draft the user has reviewed and asked to send. The recipients are the draft\'s To, Cc ' +
+        'and Bcc (Bcc is left out of the headers sent); only the Date changes, to the send time. A draft flagged ' +
+        '\\Deleted is refused, so a sent draft that could only be flagged can\'t go out twice. sent: true with a ' +
+        `draft of "${quotedKey(SENT_DRAFT_MESSAGES['flagged-deleted'])}" means the draft was flagged \\Deleted ` +
+        "rather than expunged; the user's mail client purges it later." +
+        partialHint('the message was sent but its Sent copy failed (sent_copy) or the draft is still in Drafts (draft)'),
+      inputSchema: {
+        type: 'object',
+        properties: { uid: uidProp('UID of the draft to send (from list_drafts)') },
+        required: ['uid'],
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    });
   }
   return tools;
 }
@@ -742,6 +870,12 @@ export function toolDefinitions(config) {
 // ---------------------------------------------------------------------------
 // Tool handlers
 // ---------------------------------------------------------------------------
+
+/** The error for a sending tool while ALLOW_SEND is off. */
+const SEND_DISABLED = {
+  send_email: 'Sending is disabled on this server (set ALLOW_SEND=true to enable it). Use create_draft instead.',
+  send_draft: 'Sending is disabled on this server (set ALLOW_SEND=true to enable it). Send the draft from your mail client instead.',
+};
 
 function ok(data) {
   return { content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }] };
@@ -984,9 +1118,7 @@ export const handlers = {
   },
 
   async send_email(config, args) {
-    if (!config.allowSend) {
-      throw new InputError('Sending is disabled on this server (set ALLOW_SEND=true to enable it). Use create_draft instead.');
-    }
+    if (!config.allowSend) throw new InputError(SEND_DISABLED.send_email);
     if (!config.smtp.host) throw new InputError('SMTP_HOST is not configured');
 
     let mail;
@@ -996,13 +1128,7 @@ export const handlers = {
       mail = mailFromArgs(config, args, undefined);
     }
 
-    const transporter = nodemailer.createTransport({
-      host: config.smtp.host,
-      port: config.smtp.port,
-      secure: config.smtp.secure,
-      auth: { user: config.smtp.user, pass: config.smtp.pass },
-      tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
-    });
+    const transporter = smtpTransport(config);
     let info;
     try {
       info = await transporter.sendMail(mail);
@@ -1010,18 +1136,12 @@ export const handlers = {
       transporter.close();
     }
 
-    let sentCopy;
-    const save = config.saveSent === 'true' || (config.saveSent === 'auto' && !providerSavesSent(config.smtp.host));
-    if (!save) {
-      sentCopy = config.saveSent === 'false' ? 'skipped (SMTP_SAVE_SENT=false)' : 'skipped (provider files sent mail itself)';
-    } else {
+    let sentCopy = sentCopySkipped(config);
+    if (!sentCopy) {
       try {
-        sentCopy = await withImap(config, async (client) => {
-          const sent = await requireSpecialFolder(client, config, 'sent');
-          const raw = await buildRaw({ ...mail, messageId: info.messageId }, { keepBcc: true });
-          await client.append(sent, raw, ['\\Seen'], mail.date);
-          return `saved to "${sent}"`;
-        });
+        sentCopy = await withImap(config, async (client) =>
+          appendSent(client, config, await buildRaw({ ...mail, messageId: info.messageId }, { keepBcc: true }), mail.date)
+        );
       } catch (err) {
         sentCopy = `failed: ${err.message}`;
       }
@@ -1035,6 +1155,75 @@ export const handlers = {
       sent_copy: sentCopy,
     };
   },
+
+  async send_draft(config, args) {
+    if (!config.allowSend) throw new InputError(SEND_DISABLED.send_draft);
+    if (!config.smtp.host) throw new InputError('SMTP_HOST is not configured');
+    const uid = parseUid(args.uid);
+    const from = envelopeSender(config);
+    return withImap(config, async (client) => {
+      const folder = await requireSpecialFolder(client, config, 'drafts');
+      // Read-only for the fetch: nothing about the draft changes unless the send succeeds.
+      const box = await client.mailboxOpen(folder, { readOnly: true });
+      await assertExists(client, uid, folder);
+      const meta = await client.fetchOne(String(uid), { uid: true, size: true, flags: true }, { uid: true });
+      if (!meta) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
+      if (meta.flags?.has('\\Deleted')) {
+        throw new InputError(`Draft UID ${uid} is flagged \\Deleted (already sent, or deleted); not sending it`);
+      }
+      const tooBig = (bytes) =>
+        new InputError(`Draft UID ${uid} is ${bytes} bytes; send_draft sends at most ${MAX_SEND_BYTES} (25 MB)`);
+      if (meta.size > MAX_SEND_BYTES) throw tooBig(meta.size);
+      const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
+      if (!msg?.source) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
+      if (msg.source.length > MAX_SEND_BYTES) throw tooBig(msg.source.length);
+
+      // Recipients from the parsed headers (address objects, never display text); the body isn't needed.
+      const parsed = await simpleParser(Buffer.from(`${splitHeaders(msg.source).header}\r\n\r\n`, 'latin1'));
+      const to = envelopeRecipients(parsed);
+      if (!to.length) throw new InputError(`Draft UID ${uid} has no recipients (To, Cc or Bcc); nothing was sent`);
+
+      const date = new Date();
+      const transporter = smtpTransport(config);
+      let info;
+      try {
+        info = await transporter.sendMail({ raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to } });
+      } finally {
+        transporter.close();
+      }
+
+      // Sent. Nothing below throws: a failure is reported next to sent: true, so it never reads as "try again".
+      let sentCopy = sentCopySkipped(config);
+      if (!sentCopy) {
+        try {
+          sentCopy = await appendSent(client, config, restamp(msg.source, date, { keepBcc: true }), date);
+        } catch (err) {
+          sentCopy = `failed: ${err.message}`;
+        }
+      }
+      let draft;
+      try {
+        const reopened = await client.mailboxOpen(folder);
+        // UIDs are only unique within one UIDVALIDITY: after a change, this UID may name another message.
+        draft =
+          String(reopened.uidValidity) === String(box.uidValidity)
+            ? SENT_DRAFT_MESSAGES[await removeOne(client, uid)]
+            : draftNotRemoved(`the UIDVALIDITY of "${folder}" changed, so UID ${uid} may now be another message`);
+      } catch (err) {
+        draft = draftNotRemoved(err.message);
+      }
+      const partial = sentCopy.startsWith('failed') || draft.startsWith('not removed');
+      return {
+        sent: true,
+        ...(partial ? { partial: true } : {}),
+        message_id: parsed.messageId ?? null,
+        accepted: info.accepted,
+        rejected: info.rejected,
+        sent_copy: sentCopy,
+        draft,
+      };
+    });
+  },
 };
 
 export function createServer(config) {
@@ -1047,7 +1236,7 @@ export function createServer(config) {
     const listed = toolDefinitions(config).some((t) => t.name === name);
     const handler = Object.prototype.hasOwnProperty.call(handlers, name) ? handlers[name] : null;
     if (!handler || !listed) {
-      if (name === 'send_email') return fail('Sending is disabled on this server (set ALLOW_SEND=true to enable it). Use create_draft instead.');
+      if (Object.prototype.hasOwnProperty.call(SEND_DISABLED, name)) return fail(SEND_DISABLED[name]);
       return fail(`Unknown tool: ${name}`);
     }
     try {
