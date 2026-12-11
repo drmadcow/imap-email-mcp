@@ -8,6 +8,26 @@ Replies built from `reply_to_uid` behave like a mail client's: optional reply-al
 
 - Read `replyContext` and `mailFromArgs`. Recipients must stay structured (`{name, address}`): PR #1's review A2.
 
+**Step 0 findings (2026-12-11, build):**
+
+- `replyContext` already builds To from the IMAP envelope as `{name, address}` objects (imapflow gives group names
+  an empty address, and those are dropped), so Reply-To/From, To and Cc all come from the envelope; the display names
+  are never parsed. It now also fetches the source (read-only open, so `\Seen` is untouched) when quoting, and the
+  quote uses mailparser's `text` (generated from the HTML for an HTML-only original). `mailFromArgs` merges the
+  computed fields with an explicit `to`/`cc`.
+- Self-removal applies to every computed reply, not only `reply_all` (the Recipients list says "Removed from both"):
+  a plain reply to a message whose Reply-To/From is your own address is now an error asking for `to`; 2.0 addressed it
+  to you.
+- `SMTP_USER` and `IMAP_USER` are logins: each is compared whole (lower-case), so one that isn't an address matches
+  nothing. `EMAIL_FROM` is parsed with `addressparser` for its address (it's operator config, not email content).
+- An explicit `to` (the caller's own argument) is parsed with `addressparser`, as nodemailer parses it, only to keep
+  its addresses out of a computed Cc. An explicit `cc` with a computed To that comes out empty is an error (nothing to
+  move into To).
+- Choices the spec leaves open: `reply_all`/`quote_original` given without `reply_to_uid`, or not a boolean, is an
+  error; the HTML quote has the attribution line as an escaped `<p>` before the `<blockquote>`; trailing newlines of
+  the body and of the original are trimmed before the quote; an original with no text gets no quote; the 50,000-
+  character cut never splits a surrogate pair; `create_draft`'s result now has `cc` too.
+
 ## Parameters (on `create_draft` and `send_email`, used only with `reply_to_uid`)
 
 - `reply_all` (boolean, default false).

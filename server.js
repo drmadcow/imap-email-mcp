@@ -484,23 +484,128 @@ function extractMessageIds(value) {
   return s.match(/<[^<>\s]+>/g) || [];
 }
 
-/** Threading data for a reply to `uid` in `folder`. */
-async function replyContext(client, folder, uid) {
+/** The most characters of the original's text a reply quotes. */
+const MAX_QUOTE_CHARS = 50000;
+
+/** Structured addresses from an envelope list: a display name is untrusted text and is never re-parsed as an address. */
+const envelopeAddresses = (list) => (list || []).filter((a) => a.address).map((a) => ({ name: a.name || '', address: a.address }));
+
+/**
+ * Threading data for a reply to `uid` in `folder`, the original's recipients (structured, from the envelope) and,
+ * with `quote`, its plain text. The folder is opened read-only, so nothing marks the original read.
+ */
+async function replyContext(client, folder, uid, { quote }) {
   await client.mailboxOpen(folder, { readOnly: true });
-  const msg = await client.fetchOne(String(uid), { uid: true, envelope: true, headers: ['references'] }, { uid: true });
+  const query = { uid: true, envelope: true, headers: ['references'], ...(quote ? { source: true } : {}) };
+  const msg = await client.fetchOne(String(uid), query, { uid: true });
   if (!msg) throw new InputError(`No message with UID ${uid} in "${folder}" to reply to`);
   const env = msg.envelope || {};
   const prior = extractMessageIds(msg.headers ? msg.headers.toString().replace(/^references:/im, '') : '');
   const messageId = env.messageId && extractMessageIds(env.messageId)[0];
   const references = messageId ? [...prior.filter((id) => id !== messageId), messageId].slice(-20) : prior;
-  const replyTo = env.replyTo?.length ? env.replyTo : env.from;
+  const from = envelopeAddresses(env.from);
   return {
     inReplyTo: messageId || undefined,
     references: references.length ? references.join(' ') : undefined,
     subject: env.subject || '',
-    // Structured addresses: a display name is untrusted text and must never be re-parsed as an address.
-    to: (replyTo || []).filter((a) => a.address).map((a) => ({ name: a.name || '', address: a.address })),
+    replyTo: env.replyTo?.length ? envelopeAddresses(env.replyTo) : from,
+    to: envelopeAddresses(env.to),
+    cc: envelopeAddresses(env.cc),
+    from: from[0],
+    // imapflow keeps an unparsable Date header as a string
+    date: env.date instanceof Date && !Number.isNaN(env.date.getTime()) ? env.date : undefined,
+    text: quote && msg.source ? (await simpleParser(msg.source)).text || '' : undefined,
   };
+}
+
+/**
+ * The owner's own addresses, lower-case: the address in EMAIL_FROM, SMTP_USER and IMAP_USER. A computed reply never
+ * goes to them. The logins are compared whole: one that isn't an address matches no recipient.
+ */
+export function ownAddresses(config) {
+  const own = new Set();
+  for (const a of addressparser(String(config.from || ''), { flatten: true })) {
+    if (a.address) own.add(a.address.trim().toLowerCase());
+  }
+  for (const login of [config.smtp.user, config.imap.user]) {
+    if (login && String(login).trim()) own.add(String(login).trim().toLowerCase());
+  }
+  return own;
+}
+
+/**
+ * A reply's To and Cc. To: the original's Reply-To (or From), plus its To with replyAll; Cc: its Cc with replyAll.
+ * The owner's addresses are dropped and an address appears once (To wins). An explicit to or cc replaces its computed
+ * field; an explicit to's addresses are also left out of a computed Cc. When only Cc is left, its first address
+ * moves to To. Computed recipients stay address objects.
+ */
+function replyRecipients(config, reply, { replyAll, to, cc }) {
+  const taken = ownAddresses(config);
+  const take = (list) =>
+    list.filter((a) => {
+      const key = a.address.toLowerCase();
+      if (taken.has(key)) return false;
+      taken.add(key);
+      return true;
+    });
+  if (to !== undefined) {
+    // The caller's own argument, parsed as nodemailer will parse it: never text from the original.
+    for (const a of addressparser(to, { flatten: true })) if (a.address) taken.add(a.address.toLowerCase());
+  }
+  const toList = to === undefined ? take([...reply.replyTo, ...(replyAll ? reply.to : [])]) : to;
+  const ccList = cc === undefined ? (replyAll ? take(reply.cc) : []) : cc;
+  if (Array.isArray(toList) && !toList.length) {
+    if (!Array.isArray(ccList) || !ccList.length) {
+      throw new InputError(
+        `No one to reply to: every address in the original's ${replyAll ? 'Reply-To/From, To and Cc' : 'Reply-To/From'} ` +
+          'is your own (EMAIL_FROM, SMTP_USER or IMAP_USER). Give to.'
+      );
+    }
+    return { to: ccList.slice(0, 1), cc: ccList.length > 1 ? ccList.slice(1) : undefined };
+  }
+  return { to: toList, cc: Array.isArray(ccList) && !ccList.length ? undefined : ccList };
+}
+
+const escapeHtml = (s) =>
+  s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+/**
+ * The quoted original, as text and (for a reply with HTML) HTML. Untrusted text, copied as data: the original's HTML
+ * is never used, only its plain text, escaped. Null when the original has no text.
+ */
+function quoteOriginal(reply) {
+  let text = (reply.text || '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+  if (!text) return null;
+  const truncated = text.length > MAX_QUOTE_CHARS;
+  if (truncated) {
+    // Don't cut a surrogate pair in half.
+    const end = /[\uD800-\uDBFF]/.test(text[MAX_QUOTE_CHARS - 1]) ? MAX_QUOTE_CHARS - 1 : MAX_QUOTE_CHARS;
+    text = text.slice(0, end);
+  }
+  const who = oneLine(reply.from?.name) || reply.from?.address || 'the sender';
+  const attribution = reply.date ? `On ${dateValue(reply.date)}, ${who} wrote:` : `${who} wrote:`;
+  const lines = text.split('\n');
+  const marker = '[quoted text truncated]';
+  return {
+    text: [attribution, ...lines.map((l) => `> ${l}`), ...(truncated ? [`> ${marker}`] : [])].join('\n'),
+    html:
+      `<p>${escapeHtml(attribution)}</p><blockquote>` +
+      [...lines, ...(truncated ? [marker] : [])].map(escapeHtml).join('<br>') +
+      '</blockquote>',
+  };
+}
+
+/** reply_all and quote_original: booleans, and only with reply_to_uid. */
+function replyOptions(args) {
+  const out = {};
+  for (const key of ['reply_all', 'quote_original']) {
+    const v = optionalString(args, key);
+    if (v === undefined) continue;
+    if (typeof v !== 'boolean') throw new InputError(`${key} must be true or false`);
+    if (args.reply_to_uid === undefined) throw new InputError(`${key} is used only with reply_to_uid`);
+    out[key] = v;
+  }
+  return { replyAll: out.reply_all === true, quote: out.quote_original !== false };
 }
 
 function reSubject(subject) {
@@ -510,21 +615,31 @@ function reSubject(subject) {
 
 /** Build the nodemailer message object from tool args (plus optional reply context). */
 function mailFromArgs(config, args, reply) {
-  const to = oneLine(optionalString(args, 'to')) ?? reply?.to;
+  const { replyAll } = replyOptions(args);
+  let to = oneLine(optionalString(args, 'to'));
+  let cc = oneLine(optionalString(args, 'cc'));
+  if (reply) ({ to, cc } = replyRecipients(config, reply, { replyAll, to, cc }));
   if (!to || (Array.isArray(to) && !to.length)) {
     throw new InputError('to is required (or give reply_to_uid to reply to the sender)');
   }
   let subject = oneLine(optionalString(args, 'subject'));
   if (reply) subject = reSubject(subject ?? reply.subject);
   if (subject === undefined) throw new InputError('subject is required');
+  let text = optionalString(args, 'body') ?? '';
+  let html = optionalString(args, 'html');
+  const quoted = reply && reply.text !== undefined ? quoteOriginal(reply) : null;
+  if (quoted) {
+    text = `${text ? `${String(text).replace(/(\r?\n)+$/, '')}\n\n` : ''}${quoted.text}`;
+    if (html !== undefined && html !== '') html = `${html}${quoted.html}`;
+  }
   return {
     from: config.from,
     to,
-    cc: oneLine(optionalString(args, 'cc')),
+    cc,
     bcc: oneLine(optionalString(args, 'bcc')),
     subject,
-    text: optionalString(args, 'body') ?? '',
-    html: optionalString(args, 'html'),
+    text,
+    html,
     inReplyTo: reply?.inReplyTo,
     references: reply?.references,
     date: new Date(),
@@ -677,8 +792,23 @@ const composeProps = {
   bcc: { type: 'string', description: 'BCC recipients, comma-separated' },
 };
 const replyProps = {
-  reply_to_uid: uidProp('UID of the message being replied to. Adds In-Reply-To/References so it threads, prefixes "Re:", and defaults "to" to the original sender.'),
+  reply_to_uid: uidProp(
+    'UID of the message being replied to. Adds In-Reply-To/References so it threads, prefixes "Re:", defaults "to" ' +
+      "to the original sender (its Reply-To, else From; never your own address) and quotes the original's text below the body."
+  ),
   reply_to_folder: folderProp('Folder holding the message being replied to (default: INBOX)'),
+  reply_all: {
+    type: 'boolean',
+    description:
+      "Only with reply_to_uid: also send to the original's To, and Cc its Cc. Your own addresses are left out and " +
+      'each address appears once. An explicit to or cc replaces that computed field. Default false.',
+  },
+  quote_original: {
+    type: 'boolean',
+    description:
+      "Only with reply_to_uid: quote the original's plain text below the body (\"On <date>, <sender> wrote:\", each " +
+      `line prefixed "> ", at most ${MAX_QUOTE_CHARS.toLocaleString('en-US')} characters); with html, also as an escaped blockquote. Default true.`,
+  },
 };
 
 export function toolDefinitions(config) {
@@ -891,7 +1021,8 @@ async function draftFromArgs(client, config, args) {
   let reply;
   if (args.reply_to_uid !== undefined) {
     const uid = parseUid(args.reply_to_uid, 'reply_to_uid');
-    reply = await replyContext(client, parseFolder(args.reply_to_folder, 'INBOX', 'reply_to_folder'), uid);
+    const { quote } = replyOptions(args);
+    reply = await replyContext(client, parseFolder(args.reply_to_folder, 'INBOX', 'reply_to_folder'), uid, { quote });
   }
   return mailFromArgs(config, args, reply);
 }
@@ -974,7 +1105,14 @@ export const handlers = {
       const raw = await buildRaw(mail, { keepBcc: true });
       const res = await client.append(folder, raw, ['\\Draft', '\\Seen'], mail.date);
       if (!res) throw new Error(`Server refused to save the draft in "${folder}"`);
-      return { created: true, folder, uid: res.uid ?? null, subject: mail.subject, to: displayAddresses(mail.to) };
+      return {
+        created: true,
+        folder,
+        uid: res.uid ?? null,
+        subject: mail.subject,
+        to: displayAddresses(mail.to),
+        cc: displayAddresses(mail.cc),
+      };
     });
   },
 

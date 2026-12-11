@@ -97,7 +97,7 @@ Add to your config file:
 
 - **Read emails** - List and read emails from any folder, without marking them read
 - **Search** - Search by subject, sender, recipient, body, date and unread status
-- **Compose** - Create and update drafts, including threaded replies
+- **Compose** - Create and update drafts, including threaded replies (reply-all, with the original quoted)
 - **Organize** - Move emails between folders, mark read/unread and flagged
 - **Delete** - Move to Trash (permanent deletion only when enabled)
 - **Send** - Optional (`ALLOW_SEND=true`): send a new email, or send a draft you reviewed exactly as saved; copies sent mail to your Sent folder
@@ -154,15 +154,17 @@ Add to your config file:
 | `search_emails` | Search by subject, from, to, body, dates, unread |
 | `list_drafts` | List drafts |
 | `get_draft` | Read one draft, with its HTML |
-| `create_draft` | New draft; `reply_to_uid` makes it a threaded reply |
+| `create_draft` | New draft; `reply_to_uid` makes it a threaded reply that quotes the original's text (`quote_original: false` to leave it out); `reply_all: true` also addresses the original's To and Cc, leaving out your own addresses |
 | `update_draft` | Replace a draft; omitted fields keep their values |
 | `move_email` | Move one email to another folder |
 | `mark_email` | Mark read/unread, flagged/unflagged |
 | `delete_email` | Move one email to Trash (`permanent: true` only with `ALLOW_PERMANENT_DELETE`) |
-| `send_email` | Send now, optionally as a threaded reply (only with `ALLOW_SEND`) |
+| `send_email` | Send now, optionally as a threaded reply with `reply_all` and `quote_original` as in `create_draft` (only with `ALLOW_SEND`) |
 | `send_draft` | Send a saved draft exactly as written (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts (only with `ALLOW_SEND`) |
 
 Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
+
+**Replies.** With `reply_to_uid`, To is the original's Reply-To (or From); `reply_all: true` adds its To, and Cc gets its Cc. Your own addresses (the address in `EMAIL_FROM`, `SMTP_USER` and `IMAP_USER`) are left out and each address appears once; if only Cc is left, its first address moves to To. An explicit `to` or `cc` replaces that computed field. Recipients come from the original's address headers, never from its text or display names. The original's plain text is quoted below your body (`On <date>, <sender> wrote:`, each line prefixed `> `, at most 50,000 characters); with `html`, the same text is added as an escaped `<blockquote>`. The original's HTML is never copied, so its remote images and scripts stay out of your mail.
 
 ## Usage Examples
 
@@ -171,6 +173,7 @@ Once configured, use natural language:
 - "Check my inbox for unread emails"
 - "Search for emails from john@example.com"
 - "Create a draft email to sarah@example.com about the meeting tomorrow"
+- "Reply all to the last email from Sam, quoting it, as a draft"
 - "Show me my drafts folder"
 
 ## Security Best Practices
@@ -238,6 +241,7 @@ Once configured, use natural language:
 
 - CI on GitHub Actions runs the tests and `npm audit --omit=dev` on every push and pull request; Dependabot proposes dependency and action updates monthly.
 - New: `send_draft` (with `ALLOW_SEND`) sends a saved draft exactly as written, then removes it from Drafts: draft, review, then send. Only `Date` changes; `Bcc` goes in the envelope, not the headers; drafts over 25 MiB (26,214,400 bytes) are refused.
+- Replies (`create_draft`/`send_email` with `reply_to_uid`) quote the original's text by default (`quote_original: false` to leave it out), and `reply_all: true` also addresses the original's To and Cc. Your own addresses are never a computed recipient, so a reply to a message only you are on is now an error asking for `to`.
 
 ## Development
 
