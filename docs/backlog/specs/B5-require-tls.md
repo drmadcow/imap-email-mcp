@@ -70,3 +70,10 @@ for plain-text servers, with the setting that restores it.
 | F2: the README rows don't say the two settings accept only `true`/`false` | Fixed: both README rows and the `.env.example` comments say so |
 | F3: the certificate tests rely on the fixtures' certificates being untrusted by accident (expiry) | Partly wrong: both bundled certificates are self-signed (issuer = subject, checked; hoodiecrow's is valid to 2126), so a renewal stays untrusted. Fixed what was fragile: the SMTP test no longer matches the phrase "certificate" in a raw library message but the setting's message (F1), whose reason covers expired and self-signed alike; the IMAP test already matched any reason. Recorded in step 0 |
 | F4: two idioms for "use the default" (`defaults()` and `SMTP_REQUIRE_TLS: ''`), and `envFor` silently disables both | Fixed: one helper `tlsEnv(env, set)` drops both and adds what a test names; `smtpEnv` builds the SMTP tests' env with it; comment at `envFor` points to it |
+
+#### Leftover nits (fix check 1)
+
+- N1: `server.js:865` the SMTP "STARTTLS ... failed" message (and IMAP's, `server.js:269`) attaches the refusal advice; for a certificate failure name `SMTP_TLS_REJECT_UNAUTHORIZED`/`IMAP_TLS_REJECT_UNAUTHORIZED` (self-signed) instead.
+- N2: `README.md:122`, `:129`, `.env.example:15`, `:25` "only true/false" / "any other value stops the server": say any case and surrounding spaces are accepted.
+- N3: `test/server.test.js:1347` the "keeps its own error" guard asserts only "not STARTTLS"; also match the connection's own error (e.g. `/ECONNREFUSED/`).
+- N4: `server.js:859` the certificate mapping could also require `err.command === 'CONN'` to state the intent in code.
