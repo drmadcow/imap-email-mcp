@@ -154,6 +154,22 @@ async function call(client, name, args = {}) {
 }
 
 /**
+ * An argument as a failure message shows it: a string JSON-quoted and cut at 80 code points (before escaping);
+ * a number, bigint, boolean or undefined as itself; null, arrays, objects, functions and symbols only by kind, since
+ * those can carry a user toString that would throw while the message is built.
+ */
+function showArg(v) {
+  if (typeof v === 'string') {
+    const chars = [...v];
+    return JSON.stringify(chars.length > 80 ? `${chars.slice(0, 80).join('')}...` : v);
+  }
+  if (v === null) return '<null>';
+  if (Array.isArray(v)) return '<array>';
+  if (typeof v === 'object' || typeof v === 'function' || typeof v === 'symbol') return `<${typeof v}>`;
+  return typeof v === 'bigint' ? `${v}n` : String(v);
+}
+
+/**
  * A description quotes a flagged result as `<field> of "<key>"`, where the key is the value up to its parenthetical
  * advice, " (…)" (server.js's quotedKey). Pins that the tool's description quotes exactly one key for the field, and
  * that the key is the start of the value. Only for the 'flagged-deleted' entry of SOURCE_MESSAGES/OLD_DRAFT_MESSAGES:
@@ -161,16 +177,14 @@ async function call(client, name, args = {}) {
  * are in no map.
  */
 async function assertQuotesValue(mcp, tool, field, value) {
-  // failure messages show arguments only through show(): it never calls a user toString and stays short
-  const show = (v) => (typeof v === 'string' ? JSON.stringify(v.length > 80 ? `${v.slice(0, 80)}...` : v) : `<${v === null ? 'null' : typeof v}>`);
   const found = (await mcp.listTools()).tools.find((t) => t.name === tool);
   assert.ok(found, `${tool} must be in the tool list`);
-  assert.ok(typeof field === 'string' && typeof value === 'string', `${tool}: field and value must be strings, got field ${show(field)} and value ${show(value)}`);
+  assert.ok(typeof field === 'string' && typeof value === 'string', `${tool}: field and value must be strings, got field ${showArg(field)} and value ${showArg(value)}`);
   const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const hits = [...found.description.matchAll(new RegExp(`${escaped} of "([^"]+)"`, 'g'))];
   assert.equal(hits.length, 1, `${tool}'s description must quote the flagged ${field} exactly once; found ${hits.length}: ${JSON.stringify(hits.map((m) => m[1]))}`);
   const key = hits[0][1];
-  assert.ok(value.startsWith(`${key} (`), `${tool}: the quoted ${field} "${key}" is the real value up to " ("; got ${show(value)}`);
+  assert.ok(value.startsWith(`${key} (`), `${tool}: the quoted ${field} "${key}" is the real value up to " ("; got ${showArg(value)}`);
 }
 
 async function inspect(port, folder) {
