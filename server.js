@@ -840,17 +840,25 @@ function smtpTransport(config) {
 const SMTP_TLS_ADVICE = 'Use SMTP_SECURE=true (port 465), or set SMTP_REQUIRE_TLS=false only for a trusted local server.';
 
 /**
- * sendMail, with a failed required STARTTLS (ETLS, which nodemailer raises only while upgrading, before AUTH and
- * DATA) reported naming the setting. The server's reply and the library's reason carry no credential. A failed TLS
- * handshake (an untrusted certificate) comes as the socket's own error and is passed on as it is: with requireTLS
- * nothing was authenticated or sent either way.
+ * Node's codes for a certificate that failed verification. Verification happens only in a TLS handshake, and with
+ * SMTP_SECURE=false the only handshake is the STARTTLS upgrade, before AUTH.
+ */
+const TLS_CERT_ERROR =
+  /^(CERT_|UNABLE_TO_|DEPTH_ZERO_SELF_SIGNED_CERT$|SELF_SIGNED_CERT_IN_CHAIN$|INVALID_CA$|HOSTNAME_MISMATCH$|ERR_TLS_CERT_ALTNAME_INVALID$)/;
+
+/**
+ * sendMail, with a failed required STARTTLS reported naming the setting: ETLS (which nodemailer raises only while
+ * upgrading, before AUTH and DATA), or the handshake's certificate error, which nodemailer passes on as ESOCKET with
+ * the certificate code in originalCode. The server's reply and the library's reason carry no credential. Any other
+ * error is passed on as it is.
  */
 async function smtpSend(config, transporter, mail) {
   try {
     return await transporter.sendMail(mail);
   } catch (err) {
-    if (!smtpRequiresStartTls(config) || err?.code !== 'ETLS') throw err;
-    const refused = err.command === 'STARTTLS' && typeof err.response === 'string' && err.response !== '';
+    const certificate = err?.code === 'ESOCKET' && TLS_CERT_ERROR.test(String(err.originalCode ?? ''));
+    if (!smtpRequiresStartTls(config) || (err?.code !== 'ETLS' && !certificate)) throw err;
+    const refused = err.code === 'ETLS' && err.command === 'STARTTLS' && typeof err.response === 'string' && err.response !== '';
     throw new Error(
       refused
         ? `The SMTP server did not offer STARTTLS, so neither the password nor the message was sent. ${SMTP_TLS_ADVICE}`

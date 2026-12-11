@@ -29,8 +29,13 @@ Findings (2026-12-11, imapflow 2.12.2, nodemailer 10.6.6, against the test mocks
 - nodemailer with `requireTLS: true` sends STARTTLS even when EHLO doesn't list it; smtp-server without it answers
   500 and nodemailer fails with code `ETLS`, command `STARTTLS`, message `Error upgrading connection with STARTTLS:
   500 Error: command not recognized`, before AUTH. A failed handshake comes as `ESOCKET` (command `CONN`, e.g.
-  `certificate has expired`: smtp-server's built-in certificate has expired, so the passing test needs
-  `SMTP_TLS_REJECT_UNAUTHORIZED=false`), also before AUTH; that error is passed on as it is.
+  `certificate has expired`, with Node's certificate code in `originalCode`: smtp-server's built-in certificate is
+  self-signed and has expired, so the passing test needs `SMTP_TLS_REJECT_UNAUTHORIZED=false`), also before AUTH.
+  With a plain-text start the STARTTLS upgrade is the only handshake, so that error is reported as a failed STARTTLS
+  (review step 1, F1); any other socket error (e.g. a refused connection) is passed on as it is. hoodiecrow's bundled
+  certificate is self-signed too (valid to 2126), so both certificate tests stay untrusted if a package renews it.
+- With `requireTLS`, an EHLO the server rejects is not retried as HELO: nodemailer fails with `ECONNECTION` (`EHLO
+  failed but HELO does not support required STARTTLS`), passed on as it is (stricter, as the goal wants; untested).
 - Design within the goal: the "did not offer" message is given when the IMAP capability list lacks STARTTLS, or when
   the SMTP server answered STARTTLS with a refusal; any other required-STARTTLS failure says `STARTTLS with the ...
   server failed (<reason>)`. The SMTP messages say "neither the password nor the message was sent".
@@ -56,3 +61,12 @@ README rows; the Outlook provider row (port 587) notes STARTTLS is required by d
 for plain-text servers, with the setting that restores it.
 
 ## Review
+
+### B5 review (PR #6), step 1
+
+| Finding | Outcome |
+|---|---|
+| F1: an SMTP certificate failure (nodemailer `ESOCKET`, command `CONN`) passed on raw, not as "STARTTLS with the SMTP server failed (...)"; that branch was unpinned | Fixed: with a required STARTTLS, `ESOCKET` whose `originalCode` is a Node certificate code (`TLS_CERT_ERROR`) gets the "failed (...)" message (the upgrade is the only handshake on a plain start); `refused` now also requires `ETLS`. Test "a STARTTLS that fails (an untrusted certificate)" asserts the whole prefix (red on the old code); new guard "a connection that never reached STARTTLS keeps its own error" (refused port not relabelled). Step-0 note updated |
+| F2: the README rows don't say the two settings accept only `true`/`false` | Fixed: both README rows and the `.env.example` comments say so |
+| F3: the certificate tests rely on the fixtures' certificates being untrusted by accident (expiry) | Partly wrong: both bundled certificates are self-signed (issuer = subject, checked; hoodiecrow's is valid to 2126), so a renewal stays untrusted. Fixed what was fragile: the SMTP test no longer matches the phrase "certificate" in a raw library message but the setting's message (F1), whose reason covers expired and self-signed alike; the IMAP test already matched any reason. Recorded in step 0 |
+| F4: two idioms for "use the default" (`defaults()` and `SMTP_REQUIRE_TLS: ''`), and `envFor` silently disables both | Fixed: one helper `tlsEnv(env, set)` drops both and adds what a test names; `smtpEnv` builds the SMTP tests' env with it; comment at `envFor` points to it |

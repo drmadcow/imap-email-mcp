@@ -303,7 +303,8 @@ function envFor(imapPort, extra = {}) {
     IMAP_TLS: 'false',
     IMAP_USER: 'testuser',
     IMAP_PASSWORD: 'testpass',
-    // The mock servers run without TLS; the 'STARTTLS required' tests cover the default.
+    // The mock servers run without TLS, so both are off here. The 'STARTTLS required' tests start from
+    // tlsEnv(envFor(...)), which drops them, and name any they set.
     IMAP_REQUIRE_TLS: 'false',
     SMTP_REQUIRE_TLS: 'false',
     EMAIL_FROM: 'Me <me@example.com>',
@@ -1175,10 +1176,10 @@ describe('a reply reads the original\'s content only to quote it', () => {
 });
 
 describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
-  // envFor turns both off for the mocks; these tests drop that to run the default.
-  const defaults = (env) => {
+  /** env without envFor's IMAP_REQUIRE_TLS/SMTP_REQUIRE_TLS (so both are at their default, true), plus `set`. */
+  const tlsEnv = (env, set = {}) => {
     const { IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS, ...rest } = env;
-    return rest;
+    return { ...rest, ...set };
   };
   /** A hoodiecrow plugin recording each LOGIN/AUTHENTICATE and whether the connection was encrypted then. */
   const recordLogins = (logins) => (server) => {
@@ -1211,7 +1212,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
 
   it('IMAP: a server without STARTTLS is refused by default, before LOGIN, naming the setting', async () => {
     await withImapServer([], async (port, logins) => {
-      const mcp = await connectMcp(defaults(envFor(port)));
+      const mcp = await connectMcp(tlsEnv(envFor(port)));
       try {
         const res = await call(mcp, 'list_folders');
         assert.equal(res.error, IMAP_REFUSED);
@@ -1225,7 +1226,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
 
   it('IMAP: with STARTTLS offered, the default logs in only after the upgrade', async () => {
     await withImapServer(['STARTTLS'], async (port, logins) => {
-      const mcp = await connectMcp(defaults(envFor(port, { IMAP_TLS_REJECT_UNAUTHORIZED: 'false' })));
+      const mcp = await connectMcp(tlsEnv(envFor(port, { IMAP_TLS_REJECT_UNAUTHORIZED: 'false' })));
       try {
         const res = await call(mcp, 'list_folders');
         assert.ok(!res.error, res.error);
@@ -1238,7 +1239,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
 
   it('IMAP: a STARTTLS that fails (an untrusted certificate) is refused before LOGIN', async () => {
     await withImapServer(['STARTTLS'], async (port, logins) => {
-      const mcp = await connectMcp(defaults(envFor(port)));
+      const mcp = await connectMcp(tlsEnv(envFor(port)));
       try {
         const res = await call(mcp, 'list_folders');
         assert.match(res.error, /^Error: STARTTLS with the IMAP server failed \(.+\), so the password was not sent\. Use IMAP_TLS=true/);
@@ -1252,7 +1253,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
 
   it('IMAP: IMAP_REQUIRE_TLS=false allows the plain connection', async () => {
     await withImapServer([], async (port, logins) => {
-      const mcp = await connectMcp({ ...defaults(envFor(port)), IMAP_REQUIRE_TLS: 'false' });
+      const mcp = await connectMcp(tlsEnv(envFor(port), { IMAP_REQUIRE_TLS: 'false' }));
       try {
         const res = await call(mcp, 'list_folders');
         assert.ok(!res.error, res.error);
@@ -1265,7 +1266,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
 
   it('IMAP: with IMAP_TLS=true the setting has no effect (TLS from the start)', async () => {
     await withImapServer([], async (port, logins) => {
-      const mcp = await connectMcp(defaults(envFor(port, { IMAP_TLS: 'true', IMAP_TLS_REJECT_UNAUTHORIZED: 'false' })));
+      const mcp = await connectMcp(tlsEnv(envFor(port, { IMAP_TLS: 'true', IMAP_TLS_REJECT_UNAUTHORIZED: 'false' })));
       try {
         const res = await call(mcp, 'list_folders');
         assert.ok(!res.error, res.error);
@@ -1276,12 +1277,17 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
     }, { secureConnection: true });
   });
 
-  async function sendWith(smtpOptions, env, check) {
+  /** The SMTP tests' env: SMTP_REQUIRE_TLS at its default unless `set` names it; IMAP (the plain mock) stays off. */
+  const smtpEnv = (imapPort, smtpPort, set = {}) =>
+    tlsEnv(
+      envFor(imapPort, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtpPort), SMTP_SECURE: 'false' }),
+      { IMAP_REQUIRE_TLS: 'false', ...set }
+    );
+
+  async function sendWith(smtpOptions, set, check) {
     const imap = await startImap('plain');
     const smtp = await startSmtp(smtpOptions);
-    const mcp = await connectMcp(
-      envFor(imap.address().port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false', ...env })
-    );
+    const mcp = await connectMcp(smtpEnv(imap.address().port, smtp.port, set));
     try {
       await check(await call(mcp, 'send_email', { to: 'friend@example.com', subject: 'tls', body: 'hello' }), smtp);
     } finally {
@@ -1290,11 +1296,8 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
       await new Promise((resolve) => imap.close(resolve));
     }
   }
-  // IMAP stays as envFor sets it (plain allowed) so only SMTP's setting is under test.
-  const smtpDefault = { SMTP_REQUIRE_TLS: '' };
-
   it('SMTP: a server without STARTTLS is refused by default, before AUTH, and nothing is sent', async () => {
-    await sendWith({}, smtpDefault, (res, smtp) => {
+    await sendWith({}, {}, (res, smtp) => {
       assert.equal(res.error, SMTP_REFUSED);
       assert.doesNotMatch(res.error, /testpass/);
       assert.deepEqual(smtp.auths, [], 'the server never saw AUTH');
@@ -1305,9 +1308,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
   it('SMTP: send_draft is refused the same way and the draft stays', async () => {
     const imap = await startImap('gmail'); // UIDPLUS, so create_draft returns the UID
     const smtp = await startSmtp();
-    const mcp = await connectMcp(
-      envFor(imap.address().port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false', ...smtpDefault })
-    );
+    const mcp = await connectMcp(smtpEnv(imap.address().port, smtp.port));
     try {
       const draft = await call(mcp, 'create_draft', { to: 'friend@example.com', subject: 'tls draft', body: 'hello' });
       assert.ok(!draft.error, draft.error);
@@ -1325,7 +1326,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
   });
 
   it('SMTP: with STARTTLS offered, the default authenticates only after the upgrade and sends', async () => {
-    await sendWith({ starttls: true }, { ...smtpDefault, SMTP_TLS_REJECT_UNAUTHORIZED: 'false' }, (res, smtp) => {
+    await sendWith({ starttls: true }, { SMTP_TLS_REJECT_UNAUTHORIZED: 'false' }, (res, smtp) => {
       assert.ok(!res.error, res.error);
       assert.equal(res.sent, true);
       assert.ok(smtp.auths.length > 0 && smtp.auths.every((a) => a.secure === true), `AUTH only over TLS: ${JSON.stringify(smtp.auths)}`);
@@ -1333,15 +1334,30 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
     });
   });
 
-  it('SMTP: a STARTTLS that fails (an untrusted certificate) stops before AUTH, with no plain-text fallback', async () => {
-    await sendWith({ starttls: true }, smtpDefault, (res, smtp) => {
-      // nodemailer reports the handshake's own error (smtp-server's built-in certificate has expired; a fresh one
-      // would be "self-signed certificate")
-      assert.match(res.error, /certificate/i);
+  it('SMTP: a STARTTLS that fails (an untrusted certificate) stops before AUTH, naming the setting', async () => {
+    await sendWith({ starttls: true }, {}, (res, smtp) => {
+      // smtp-server's built-in certificate is self-signed (and has expired): untrusted either way
+      assert.match(res.error, /^Error: STARTTLS with the SMTP server failed \(.*certificate.*\), so neither the password nor the message was sent\. Use SMTP_SECURE=true/);
       assert.doesNotMatch(res.error, /testpass/);
       assert.deepEqual(smtp.auths, []);
       assert.equal(smtp.received.length, 0);
     });
+  });
+
+  it('SMTP: a connection that never reached STARTTLS keeps its own error', async () => {
+    const imap = await startImap('plain');
+    const closed = await startSmtp();
+    await new Promise((resolve) => closed.server.close(resolve)); // nothing listens on this port now
+    const mcp = await connectMcp(smtpEnv(imap.address().port, closed.port));
+    try {
+      const res = await call(mcp, 'send_email', { to: 'friend@example.com', subject: 'tls', body: 'hello' });
+      assert.ok(res.error, 'the send fails');
+      assert.doesNotMatch(res.error, /STARTTLS/, 'a refused connection is not called a STARTTLS failure');
+      assert.doesNotMatch(res.error, /testpass/);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => imap.close(resolve));
+    }
   });
 
   it('SMTP: SMTP_REQUIRE_TLS=false allows the plain connection', async () => {
@@ -1353,7 +1369,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
   });
 
   it('SMTP: with SMTP_SECURE=true the setting has no effect (TLS from the start)', async () => {
-    await sendWith({ secure: true }, { ...smtpDefault, SMTP_SECURE: 'true', SMTP_TLS_REJECT_UNAUTHORIZED: 'false' }, (res, smtp) => {
+    await sendWith({ secure: true }, { SMTP_SECURE: 'true', SMTP_TLS_REJECT_UNAUTHORIZED: 'false' }, (res, smtp) => {
       assert.ok(!res.error, res.error);
       assert.ok(smtp.auths.length > 0 && smtp.auths.every((a) => a.secure === true));
       assert.equal(smtp.received.length, 1);
