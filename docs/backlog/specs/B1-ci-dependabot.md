@@ -10,6 +10,18 @@ the workflow's actions are kept current by Dependabot, so the fork never drifts 
 - Check that `npm test` passes on the base and that `npm ci` works from the committed lock file.
 - Check the current major versions of `actions/checkout` and `actions/setup-node` and their latest release commits.
 
+**Step 0 findings (2026-12-11, build):**
+
+- On `backlog-v2` (42a4b36), `npm ci` installs from the committed lock file and `npm test` passes 52 of 52, none
+  skipped (Node 22.22.3, Windows). The `test` script is `node --test test/server.test.js`, a plain path, so `cmd.exe`
+  needs no glob.
+- `npm audit --omit=dev`: 0 vulnerabilities. The full `npm audit` reports 3 moderate advisories, all in the dev-only
+  test server `hoodiecrow-imap` (its bundled nodemailer and smtp-server); the fix npm offers is a breaking downgrade of
+  `hoodiecrow-imap`. CI audits `--omit=dev` as the spec says, so these don't fail it.
+- Latest releases: `actions/checkout` v7.0.1 (`3d3c42e5aac5ba805825da76410c181273ba90b1`), `actions/setup-node` v7.2.0
+  (`8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`); both tags point straight at those commits. The workflow pins them.
+- Added within the goal: checkout runs with `persist-credentials: false` (no step needs the token after checkout).
+
 ## Build
 
 1. `.github/workflows/ci.yml`, workflow name `CI`:
