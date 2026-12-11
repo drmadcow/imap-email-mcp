@@ -69,3 +69,16 @@ saved.
 README tools table and Safety section ("draft, review, then `send_draft`"); `.env.example` unchanged.
 
 ## Review
+
+### B2 review (PR #3), step 2
+
+| Finding | Outcome |
+|---|---|
+| F1 `partial` derived from the message wording | Fixed: `partial` comes from the states (`copyFailed`, and `draftLeft` from `removeOne`'s state, the UIDVALIDITY branch or a thrown removal). No behaviour change; the three "send_draft after the send" tests cover each partial shape. |
+| F2 the "do not retry" sentence written twice | Fixed: `SENT_DRAFT_MESSAGES['not-flagged']` is built with `draftNotRemoved`. Same text as before. |
+| F3 the description omits the size bound | Fixed: "A draft larger than 25 MiB is refused before anything is sent."; asserted in the bounds-and-results config test. |
+| F4 "25 MB" for 26,214,400 bytes | Fixed: "25 MiB" in the code comment, the error (`at most 26214400 bytes (25 MiB)`), the description and README. |
+| F5 README's flagged `\Deleted` entry doesn't name `send_draft` | Fixed: one bullet naming `draft`, not `partial`, and the `\Deleted` refusal. |
+| F6 `accepted`/`rejected` unpinned | Fixed: the main send test asserts `accepted` is the envelope addresses and `rejected` is empty (pins current behaviour). |
+| F7 two concurrent calls for one draft both send | Defect, fixed rather than recorded: `send_draft` claims the draft (IMAP host, port, user, UID) before its first await and refuses a second call while the first runs ("already being sent by another send_draft call"). New test: two calls via `Promise.all` put one message on the wire (two without the fix). Known limit: two separate server processes on one mailbox can still both send. |
+| (review stage) an SMTP error after DATA was transmitted (timeout or dropped connection before the 250 reply) | Recorded for the owner, not changed: the tool errors and the draft is untouched, so a retry could send a message the server did in fact accept. `send_email` has the same ambiguity; a wording change for network errors would cover both tools. |

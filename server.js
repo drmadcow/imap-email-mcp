@@ -30,7 +30,7 @@ export const VERSION = '2.0.0';
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
-/** The largest message send_draft sends: 25 MB, the limit most providers put on one message. */
+/** The largest message send_draft sends: 25 MiB (26,214,400 bytes), about the limit most providers put on one message. */
 const MAX_SEND_BYTES = 25 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -407,16 +407,17 @@ const OLD_DRAFT_MESSAGES = {
   'not-flagged': 'still in Drafts: the new version was saved, but the server refused to flag the old one (do not retry)',
 };
 
-/**
- * send_draft's draft for each state removeOne returns. The message is already sent, so the 'not-flagged' advice
- * is never to retry: the draft would go out again.
- */
+/** send_draft's draft when the sent draft is still in Drafts, unflagged: never retry, it would go out again. */
+const draftNotRemoved = (why) => `not removed: ${why} (do not retry: it was sent; delete the draft in your mail client)`;
+/** send_draft's draft for each state removeOne returns. */
 const SENT_DRAFT_MESSAGES = {
   removed: 'removed',
   'flagged-deleted': 'flagged \\Deleted, not removed (your mail client will purge it)',
-  'not-flagged': 'not removed: the server refused to flag it as deleted (do not retry: it was sent; delete the draft in your mail client)',
+  'not-flagged': draftNotRemoved('the server refused to flag it as deleted'),
 };
-const draftNotRemoved = (why) => `not removed: ${why} (do not retry: it was sent; delete the draft in your mail client)`;
+
+/** The drafts a send_draft call in this process is sending now, so a concurrent call can't send one twice. */
+const draftsInFlight = new Set();
 
 /** The part of a result message a description quotes: the text before its parenthetical advice, " (…)". */
 const quotedKey = (message) => message.split(' (')[0];
@@ -854,7 +855,8 @@ export function toolDefinitions(config) {
         'and Bcc (Bcc is left out of the headers sent); only the Date changes, to the send time. A draft flagged ' +
         '\\Deleted is refused, so a sent draft that could only be flagged can\'t go out twice. sent: true with a ' +
         `draft of "${quotedKey(SENT_DRAFT_MESSAGES['flagged-deleted'])}" means the draft was flagged \\Deleted ` +
-        "rather than expunged; the user's mail client purges it later." +
+        "rather than expunged; the user's mail client purges it later. A draft larger than 25 MiB is refused before " +
+        'anything is sent.' +
         partialHint('the message was sent but its Sent copy failed (sent_copy) or the draft is still in Drafts (draft)'),
       inputSchema: {
         type: 'object',
@@ -1161,68 +1163,85 @@ export const handlers = {
     if (!config.smtp.host) throw new InputError('SMTP_HOST is not configured');
     const uid = parseUid(args.uid);
     const from = envelopeSender(config);
-    return withImap(config, async (client) => {
-      const folder = await requireSpecialFolder(client, config, 'drafts');
-      // Read-only for the fetch: nothing about the draft changes unless the send succeeds.
-      const box = await client.mailboxOpen(folder, { readOnly: true });
-      await assertExists(client, uid, folder);
-      const meta = await client.fetchOne(String(uid), { uid: true, size: true, flags: true }, { uid: true });
-      if (!meta) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
-      if (meta.flags?.has('\\Deleted')) {
-        throw new InputError(`Draft UID ${uid} is flagged \\Deleted (already sent, or deleted); not sending it`);
-      }
-      const tooBig = (bytes) =>
-        new InputError(`Draft UID ${uid} is ${bytes} bytes; send_draft sends at most ${MAX_SEND_BYTES} (25 MB)`);
-      if (meta.size > MAX_SEND_BYTES) throw tooBig(meta.size);
-      const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
-      if (!msg?.source) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
-      if (msg.source.length > MAX_SEND_BYTES) throw tooBig(msg.source.length);
-
-      // Recipients from the parsed headers (address objects, never display text); the body isn't needed.
-      const parsed = await simpleParser(Buffer.from(`${splitHeaders(msg.source).header}\r\n\r\n`, 'latin1'));
-      const to = envelopeRecipients(parsed);
-      if (!to.length) throw new InputError(`Draft UID ${uid} has no recipients (To, Cc or Bcc); nothing was sent`);
-
-      const date = new Date();
-      const transporter = smtpTransport(config);
-      let info;
-      try {
-        info = await transporter.sendMail({ raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to } });
-      } finally {
-        transporter.close();
-      }
-
-      // Sent. Nothing below throws: a failure is reported next to sent: true, so it never reads as "try again".
-      let sentCopy = sentCopySkipped(config);
-      if (!sentCopy) {
-        try {
-          sentCopy = await appendSent(client, config, restamp(msg.source, date, { keepBcc: true }), date);
-        } catch (err) {
-          sentCopy = `failed: ${err.message}`;
+    // Claimed before the first await, so a second call for the same draft is refused before it reads anything.
+    const inFlight = `${config.imap.host}:${config.imap.port}:${config.imap.user}:${uid}`;
+    if (draftsInFlight.has(inFlight)) {
+      throw new InputError(`Draft UID ${uid} is already being sent by another send_draft call; not sending it again`);
+    }
+    draftsInFlight.add(inFlight);
+    try {
+      return await withImap(config, async (client) => {
+        const folder = await requireSpecialFolder(client, config, 'drafts');
+        // Read-only for the fetch: nothing about the draft changes unless the send succeeds.
+        const box = await client.mailboxOpen(folder, { readOnly: true });
+        await assertExists(client, uid, folder);
+        const meta = await client.fetchOne(String(uid), { uid: true, size: true, flags: true }, { uid: true });
+        if (!meta) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
+        if (meta.flags?.has('\\Deleted')) {
+          throw new InputError(`Draft UID ${uid} is flagged \\Deleted (already sent, or deleted); not sending it`);
         }
-      }
-      let draft;
-      try {
-        const reopened = await client.mailboxOpen(folder);
-        // UIDs are only unique within one UIDVALIDITY: after a change, this UID may name another message.
-        draft =
-          String(reopened.uidValidity) === String(box.uidValidity)
-            ? SENT_DRAFT_MESSAGES[await removeOne(client, uid)]
-            : draftNotRemoved(`the UIDVALIDITY of "${folder}" changed, so UID ${uid} may now be another message`);
-      } catch (err) {
-        draft = draftNotRemoved(err.message);
-      }
-      const partial = sentCopy.startsWith('failed') || draft.startsWith('not removed');
-      return {
-        sent: true,
-        ...(partial ? { partial: true } : {}),
-        message_id: parsed.messageId ?? null,
-        accepted: info.accepted,
-        rejected: info.rejected,
-        sent_copy: sentCopy,
-        draft,
-      };
-    });
+        const tooBig = (bytes) =>
+          new InputError(`Draft UID ${uid} is ${bytes} bytes; send_draft sends at most ${MAX_SEND_BYTES} bytes (25 MiB)`);
+        if (meta.size > MAX_SEND_BYTES) throw tooBig(meta.size);
+        const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
+        if (!msg?.source) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
+        if (msg.source.length > MAX_SEND_BYTES) throw tooBig(msg.source.length);
+
+        // Recipients from the parsed headers (address objects, never display text); the body isn't needed.
+        const parsed = await simpleParser(Buffer.from(`${splitHeaders(msg.source).header}\r\n\r\n`, 'latin1'));
+        const to = envelopeRecipients(parsed);
+        if (!to.length) throw new InputError(`Draft UID ${uid} has no recipients (To, Cc or Bcc); nothing was sent`);
+
+        const date = new Date();
+        const transporter = smtpTransport(config);
+        let info;
+        try {
+          info = await transporter.sendMail({ raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to } });
+        } finally {
+          transporter.close();
+        }
+
+        // Sent. Nothing below throws: a failure is reported next to sent: true, so it never reads as "try again".
+        // partial comes from these states, never from the wording of the messages.
+        let copyFailed = false;
+        let sentCopy = sentCopySkipped(config);
+        if (!sentCopy) {
+          try {
+            sentCopy = await appendSent(client, config, restamp(msg.source, date, { keepBcc: true }), date);
+          } catch (err) {
+            copyFailed = true;
+            sentCopy = `failed: ${err.message}`;
+          }
+        }
+        let draft;
+        let draftLeft = true; // still in Drafts, unflagged, unless removeOne says otherwise
+        try {
+          const reopened = await client.mailboxOpen(folder);
+          // UIDs are only unique within one UIDVALIDITY: after a change, this UID may name another message.
+          if (String(reopened.uidValidity) === String(box.uidValidity)) {
+            const state = await removeOne(client, uid);
+            draftLeft = state === 'not-flagged';
+            draft = SENT_DRAFT_MESSAGES[state];
+          } else {
+            draft = draftNotRemoved(`the UIDVALIDITY of "${folder}" changed, so UID ${uid} may now be another message`);
+          }
+        } catch (err) {
+          draft = draftNotRemoved(err.message);
+        }
+        const partial = copyFailed || draftLeft;
+        return {
+          sent: true,
+          ...(partial ? { partial: true } : {}),
+          message_id: parsed.messageId ?? null,
+          accepted: info.accepted,
+          rejected: info.rejected,
+          sent_copy: sentCopy,
+          draft,
+        };
+      });
+    } finally {
+      draftsInFlight.delete(inFlight);
+    }
   },
 };
 

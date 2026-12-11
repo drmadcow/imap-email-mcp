@@ -194,6 +194,7 @@ Once configured, use natural language:
 - The copy (or the new draft) was saved, and the original was flagged as deleted but not expunged; your mail client purges it later.
 - How it gets here: a move or delete copies the message when the server lacks MOVE or refused the MOVE, and `update_draft` always saves the new draft first. Only a server with UIDPLUS (IMAP4rev2 servers have it built in) can then expunge the one original. Without UIDPLUS the only expunge would purge every message marked deleted in the folder, which could remove mail another client marked, so the original is only flagged. With UIDPLUS, this message means the server refused to expunge that one message.
 - For `move_email` and `delete_email` the result still says `moved: true`/`deleted: true`, with this message in `source_message`; `update_draft` says it in `old_draft`.
+- For `send_draft` it is in `draft`, and the result is not `partial`: the message was sent and the draft only flagged (a send on a server without UIDPLUS); `send_draft` refuses a draft flagged deleted, so it can't go out twice.
 
 **"lacks UIDPLUS"** (`delete_email` with `permanent: true`)
 - Nothing was changed: without UIDPLUS the server can't expunge one message on its own, so the tool refused before changing anything. Move it to Trash instead. A refused expunge on a server that has UIDPLUS is under "flagged \Deleted but not removed" below.
@@ -236,7 +237,7 @@ Once configured, use natural language:
 ### Since 2.0
 
 - CI on GitHub Actions runs the tests and `npm audit --omit=dev` on every push and pull request; Dependabot proposes dependency and action updates monthly.
-- New: `send_draft` (with `ALLOW_SEND`) sends a saved draft exactly as written, then removes it from Drafts: draft, review, then send. Only `Date` changes; `Bcc` goes in the envelope, not the headers; drafts over 25 MB are refused.
+- New: `send_draft` (with `ALLOW_SEND`) sends a saved draft exactly as written, then removes it from Drafts: draft, review, then send. Only `Date` changes; `Bcc` goes in the envelope, not the headers; drafts over 25 MiB (26,214,400 bytes) are refused.
 
 ## Development
 

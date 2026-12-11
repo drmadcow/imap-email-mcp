@@ -572,6 +572,8 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.equal(res.partial, undefined);
         assert.equal(res.message_id, stored.parsed.messageId);
         assert.equal(res.sent_copy, `saved to "${L.sent}"`);
+        assert.deepEqual(res.accepted.sort(), ['copy@example.com', 'hidden@example.com', 'replies@example.com'], 'accepted: the envelope addresses');
+        assert.deepEqual(res.rejected, []);
         assert.equal(smtp.received.length, before + 1);
         const wire = smtp.received.at(-1);
         assert.equal(wire.envelope.mailFrom.address, 'me@example.com', 'envelope sender is the address of EMAIL_FROM');
@@ -651,10 +653,20 @@ for (const layout of Object.keys(LAYOUTS)) {
         await appendRaw(port, L.drafts, 'To: a@example.com\r\nSubject: binned\r\n\r\nx\r\n', ['\\Draft', '\\Deleted']);
         assert.match((await call(client, 'send_draft', { uid: await draftUid('binned') })).error, /flagged \\Deleted/);
         await appendRaw(port, L.drafts, `To: a@example.com\r\nSubject: huge draft\r\n\r\n${'x'.repeat(25 * 1024 * 1024)}\r\n`);
-        assert.match((await call(client, 'send_draft', { uid: await draftUid('huge draft') })).error, /at most 26214400 \(25 MB\)/);
+        assert.match((await call(client, 'send_draft', { uid: await draftUid('huge draft') })).error, /at most 26214400 bytes \(25 MiB\)/);
         assert.equal(smtp.received.length, before, 'nothing sent');
         const kept = (await inspect(port, L.drafts)).find((m) => m.uid === nobody);
         assert.ok(kept && !kept.flags.includes('\\Deleted'), 'a refused draft is untouched');
+      });
+
+      it('sends a draft once when two send_draft calls for it run at the same time', async () => {
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'twice at once', body: 'x' });
+        const uid = await draftUid('twice at once');
+        const before = smtp.received.length;
+        const results = await Promise.all([call(client, 'send_draft', { uid }), call(client, 'send_draft', { uid })]);
+        assert.equal(smtp.received.length, before + 1, 'one message on the wire');
+        assert.equal(results.filter((r) => r.sent === true).length, 1);
+        assert.match(results.find((r) => r.error).error, /already being sent by another send_draft call/);
       });
 
       it('leaves the draft untouched when the SMTP server refuses the message', async () => {
@@ -801,6 +813,7 @@ describe('configuration', () => {
     assert.match(tool('send_draft').description, /sent: true with a draft of "flagged \\Deleted, not removed" means the draft was flagged/);
     assert.match(tool('send_draft').description, /sends? .*exactly as saved/i);
     assert.match(tool('send_draft').description, /cannot be undone/);
+    assert.match(tool('send_draft').description, /A draft larger than 25 MiB is refused before anything is sent/);
     assert.match(tool('delete_email').description, /permanent=true, remove it for good \(cannot be undone\): there is no copy in Trash/);
     assert.match(tool('delete_email').description, /\(source_message says what happened to the original\)/);
     assert.match(tool('delete_email').description, /With permanent=true.*deleted: false means nothing was removed.*partial: true/);
