@@ -19,6 +19,22 @@ man-in-the-middle) that doesn't offer STARTTLS gets the password in clear.
 - Confirm imapflow's `doSTARTTLS: true` refuses to log in when the server doesn't offer STARTTLS, and nodemailer's
   `requireTLS` likewise; note the exact error each gives.
 
+Findings (2026-12-11, imapflow 2.12.2, nodemailer 10.6.6, against the test mocks):
+
+- imapflow with `secure: false, doSTARTTLS: true` and no STARTTLS capability throws `Server does not support
+  STARTTLS` with `tlsFailed: true`, after CAPABILITY and before LOGIN (the server saw no LOGIN). A failed handshake
+  (an untrusted certificate) also throws with `tlsFailed: true`, before LOGIN. `doSTARTTLS: true` with `secure: true`
+  is a misconfiguration error, so it is set only when `IMAP_TLS=false`; with `IMAP_REQUIRE_TLS=false` it is left
+  unset (imapflow's opportunistic STARTTLS, the 2.0 behaviour).
+- nodemailer with `requireTLS: true` sends STARTTLS even when EHLO doesn't list it; smtp-server without it answers
+  500 and nodemailer fails with code `ETLS`, command `STARTTLS`, message `Error upgrading connection with STARTTLS:
+  500 Error: command not recognized`, before AUTH. A failed handshake comes as `ESOCKET` (command `CONN`, e.g.
+  `certificate has expired`: smtp-server's built-in certificate has expired, so the passing test needs
+  `SMTP_TLS_REJECT_UNAUTHORIZED=false`), also before AUTH; that error is passed on as it is.
+- Design within the goal: the "did not offer" message is given when the IMAP capability list lacks STARTTLS, or when
+  the SMTP server answered STARTTLS with a refusal; any other required-STARTTLS failure says `STARTTLS with the ...
+  server failed (<reason>)`. The SMTP messages say "neither the password nor the message was sent".
+
 ## Behaviour
 
 - A refused connection is an error naming the setting: "The IMAP server did not offer STARTTLS, so the password was
