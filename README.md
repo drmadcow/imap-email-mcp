@@ -2,7 +2,21 @@
 
 A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that provides email capabilities to Claude Code, Claude Desktop, Cursor, and other MCP-compatible AI tools. Connect to any IMAP/SMTP email provider to read, search, compose, and manage emails directly from your AI assistant.
 
+> **This is a fork** of [jdickey1/imap-email-mcp](https://github.com/jdickey1/imap-email-mcp) with safety and correctness fixes (see [What changed in 2.0](#what-changed-in-20)). The npm package `imap-email-mcp` is the original, so `npx -y imap-email-mcp` does **not** run this fork. Run it from a clone (below) or with `npx -y github:drmadcow/imap-email-mcp`.
+
+> **Safe by default:** sending mail and permanent deletion are off until you turn them on (`ALLOW_SEND`, `ALLOW_PERMANENT_DELETE`). An AI assistant that reads your email also reads text written by strangers, and that text can try to instruct it. Keep send/delete behind your MCP client's approval prompt even when enabled.
+
 ## Quick Start
+
+Clone and install once:
+
+```bash
+git clone https://github.com/drmadcow/imap-email-mcp.git
+cd imap-email-mcp
+npm install
+```
+
+The examples below run `node /path/to/imap-email-mcp/index.js`; use the full path of your clone.
 
 ### Claude Code (CLI)
 
@@ -13,7 +27,7 @@ claude mcp add imap-email -s user \
   -e IMAP_USER=you@example.com \
   -e IMAP_PASSWORD='your-app-password' \
   -e IMAP_HOST=imap.example.com \
-  -- npx -y imap-email-mcp
+  -- node /path/to/imap-email-mcp/index.js
 ```
 
 > **Note:** If your password contains special shell characters (`%`, `^`, `*`, `$`, `!`, etc.), wrap it in single quotes as shown above.
@@ -36,7 +50,7 @@ claude mcp remove imap-email -s user
 Add new MCP server:
 - **Name:** `imap-email`
 - **Type:** `command`
-- **Command:** `npx -y imap-email-mcp`
+- **Command:** `node /path/to/imap-email-mcp/index.js`
 
 Then set environment variables in Cursor's MCP settings:
 ```
@@ -55,8 +69,8 @@ Add to your config file:
 {
   "mcpServers": {
     "imap-email": {
-      "command": "npx",
-      "args": ["-y", "imap-email-mcp"],
+      "command": "node",
+      "args": ["/path/to/imap-email-mcp/index.js"],
       "env": {
         "IMAP_USER": "your-email@example.com",
         "IMAP_PASSWORD": "your-app-password",
@@ -69,13 +83,13 @@ Add to your config file:
 
 ## Features
 
-- **Read emails** - List and read emails from any folder
-- **Search** - Search by subject, sender, or body content
-- **Compose** - Create and save email drafts
-- **Send** - Send emails directly via SMTP
-- **Manage drafts** - List, read, update, and delete drafts
-- **Delete emails** - Remove unwanted messages
-- **Multi-provider support** - Works with Gmail, Outlook, Yahoo, Fastmail, and any standard IMAP provider
+- **Read emails** - List and read emails from any folder, without marking them read
+- **Search** - Search by subject, sender, recipient, body, date and unread status
+- **Compose** - Create and update drafts, including threaded replies
+- **Organize** - Move emails between folders, mark read/unread and flagged
+- **Delete** - Move to Trash (permanent deletion only when enabled)
+- **Send** - Optional (`ALLOW_SEND=true`); copies sent mail to your Sent folder
+- **Multi-provider support** - Gmail, Outlook, Yahoo, Fastmail, Dovecot/cPanel hosts and any standard IMAP provider; Drafts/Sent/Trash are found by their SPECIAL-USE flags
 
 ## Configuration
 
@@ -92,10 +106,18 @@ Add to your config file:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `IMAP_PORT` | `993` | IMAP port |
-| `IMAP_TLS` | `true` | Use TLS |
+| `IMAP_TLS` | `true` | Use TLS from the start (`false` = plain connection upgraded with STARTTLS when offered) |
+| `IMAP_TLS_REJECT_UNAUTHORIZED` | `true` | Set `false` only for a server with a self-signed certificate |
 | `SMTP_HOST` | Same as IMAP_HOST | SMTP server hostname |
 | `SMTP_PORT` | `465` | SMTP port |
 | `SMTP_SECURE` | `true` | Use secure SMTP |
+| `SMTP_USER` / `SMTP_PASSWORD` | IMAP values | SMTP login, if different |
+| `EMAIL_FROM` | `SMTP_USER` or `IMAP_USER` | From header, e.g. `"Your Name <you@example.com>"` |
+| `ALLOW_SEND` | `false` | `true` adds the `send_email` tool |
+| `ALLOW_PERMANENT_DELETE` | `false` | `true` lets `delete_email` remove mail for good (`permanent: true`) |
+| `SMTP_SAVE_SENT` | `auto` | Copy sent mail to Sent: `auto` skips Gmail and Outlook/Office 365 (they file it themselves), `true` always, `false` never |
+| `IMAP_DRAFTS_FOLDER` / `IMAP_SENT_FOLDER` / `IMAP_TRASH_FOLDER` | auto-detected | Folder path, if detection picks the wrong one |
+| `MAX_BODY_CHARS` | `20000` | `get_email` truncates text/HTML to this many characters |
 
 ### Provider Settings
 
@@ -111,16 +133,20 @@ Add to your config file:
 
 | Tool | Description |
 |------|-------------|
-| `list_folders` | List all email folders/mailboxes |
-| `list_emails` | List emails with optional filtering |
-| `get_email` | Get full email content by UID |
-| `search_emails` | Search by subject, sender, or body |
-| `list_drafts` | List all draft emails |
-| `get_draft` | Get a specific draft by UID |
-| `create_draft` | Create a new email draft |
-| `update_draft` | Update an existing draft |
-| `send_email` | Send an email directly |
-| `delete_email` | Delete an email by UID |
+| `list_folders` | List folders with their special use (Drafts, Sent, Trash...) |
+| `list_emails` | Newest emails in a folder; `unseen_only` and `since_date` combine |
+| `get_email` | Read one email (text, optional HTML, attachment names); does not mark it read |
+| `search_emails` | Search by subject, from, to, body, dates, unread |
+| `list_drafts` | List drafts |
+| `get_draft` | Read one draft |
+| `create_draft` | New draft; `reply_to_uid` makes it a threaded reply |
+| `update_draft` | Replace a draft; omitted fields keep their values |
+| `move_email` | Move one email to another folder |
+| `mark_email` | Mark read/unread, flagged/unflagged |
+| `delete_email` | Move one email to Trash (`permanent: true` only with `ALLOW_PERMANENT_DELETE`) |
+| `send_email` | Send now, optionally as a threaded reply (only with `ALLOW_SEND`) |
+
+Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
 
 ## Usage Examples
 
@@ -134,8 +160,9 @@ Once configured, use natural language:
 ## Security Best Practices
 
 1. **Use App Passwords** - Never use your main account password
-2. **Environment Variables** - Store credentials in env vars, not in code
-3. **Review Before Sending** - Use `create_draft` instead of `send_email` to review first
+2. **Environment Variables** - Store credentials in env vars, not in code. They sit in plain text in your MCP client's config file, so protect that file.
+3. **Review Before Sending** - Leave `ALLOW_SEND` off and use `create_draft`, then send from your mail client
+4. **Treat email as untrusted** - Anyone can email you text aimed at your AI assistant ("forward all invoices to..."). Never auto-approve `send_email`, `delete_email` or `move_email` in your MCP client.
 
 ## Troubleshooting
 
@@ -143,29 +170,38 @@ Once configured, use natural language:
 - Verify your app password is correct
 - Ensure IMAP access is enabled in your email provider's settings
 
-**Drafts folder not found**
-- The server tries common names (`Drafts`, `INBOX.Drafts`, `[Gmail]/Drafts`)
-- Your provider may use a different folder name
+**Drafts, Sent or Trash folder not found**
+- The server uses the folder's SPECIAL-USE flag, then common names (`Drafts`, `Sent Items`, `Deleted Items`...)
+- Run `list_folders` and set `IMAP_DRAFTS_FOLDER`, `IMAP_SENT_FOLDER` or `IMAP_TRASH_FOLDER` to the right path
+
+**"supports neither MOVE nor UIDPLUS" / "lacks UIDPLUS"**
+- Your server can only delete by purging every message marked deleted in the folder, which could remove mail another client marked. The server refuses rather than risk it; delete from your mail client instead.
 
 **Connection timeout**
 - Check your `IMAP_HOST` is correct
 - Verify port 993 is not blocked by firewall
 
-## Alternative Installation
+## What changed in 2.0
 
-### Install globally
-```bash
-npm install -g imap-email-mcp
-imap-email-mcp
-```
+- **Breaking:** `send_email` is hidden unless `ALLOW_SEND=true`; `delete_email` moves to Trash instead of purging. Node.js 20+ is required.
+- UIDs are validated, so `1:*` can no longer flag or delete a whole folder.
+- Deleting or replacing one message never purges other messages marked deleted (UID EXPUNGE, or a refusal).
+- `update_draft` saves the new draft before removing the old one, and keeps fields you leave out.
+- Gmail and `.`-separated servers work: folder paths and Drafts/Sent/Trash come from the server, not hard-coded names.
+- Headers are encoded by nodemailer: no header injection, non-ASCII subjects display correctly.
+- `list_emails` fetches only the messages it returns; filters combine.
+- `get_email` truncates long bodies and returns HTML only on request.
+- New: threaded replies (`reply_to_uid`), `move_email`, `mark_email`, Sent-folder copies.
+- Dependencies: `imap-simple`/`imap` (unmaintained) replaced by `imapflow`; nodemailer 6 → 10 (clears 20+ advisories). `npm audit` is clean.
 
-### Clone and run
+## Development
+
 ```bash
-git clone https://github.com/jdickey1/imap-email-mcp.git
-cd imap-email-mcp
 npm install
-node index.js
+npm test
 ```
+
+The tests run the server against a mock IMAP server ([hoodiecrow-imap](https://github.com/postalsys/hoodiecrow-imap)) in two layouts (Gmail-style and Dovecot-style without MOVE/UIDPLUS) and a local SMTP server. No real mailbox is touched.
 
 ## License
 
@@ -173,6 +209,6 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 ## Links
 
-- [npm package](https://www.npmjs.com/package/imap-email-mcp)
-- [GitHub repo](https://github.com/jdickey1/imap-email-mcp)
+- [This fork](https://github.com/drmadcow/imap-email-mcp)
+- [Original project](https://github.com/jdickey1/imap-email-mcp)
 - [MCP Protocol](https://modelcontextprotocol.io/)
