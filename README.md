@@ -229,6 +229,10 @@ Once configured, use natural language:
 - New: threaded replies (`reply_to_uid`), `move_email`, `mark_email`, Sent-folder copies.
 - Dependencies: `imap-simple`/`imap` (unmaintained) replaced by `imapflow`; nodemailer 6 → 10 (clears 20+ advisories). `npm audit` is clean.
 
+### Since 2.0
+
+- CI on GitHub Actions runs the tests and `npm audit --omit=dev` on every push and pull request; Dependabot proposes dependency and action updates monthly.
+
 ## Development
 
 ```bash
@@ -237,6 +241,8 @@ npm test
 ```
 
 The tests run the server against a mock IMAP server ([hoodiecrow-imap](https://github.com/postalsys/hoodiecrow-imap)) in two layouts (Gmail-style and Dovecot-style without MOVE/UIDPLUS) and a local SMTP server. No real mailbox is touched.
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the tests and `npm audit --omit=dev` on every push and pull request, on Linux and Windows with Node 20 and 22.
 
 ## License
 
