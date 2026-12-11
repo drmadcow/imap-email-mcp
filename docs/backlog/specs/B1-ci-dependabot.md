@@ -1,0 +1,39 @@
+# B1 — CI on GitHub Actions, and Dependabot
+
+## Goal
+
+Every push and PR runs the tests and the dependency audit, on the platforms the README supports. Dependencies and
+the workflow's actions are kept current by Dependabot, so the fork never drifts back to a vulnerable nodemailer.
+
+## Step 0
+
+- Check that `npm test` passes on the base and that `npm ci` works from the committed lock file.
+- Check the current major versions of `actions/checkout` and `actions/setup-node` and their latest release commits.
+
+## Build
+
+1. `.github/workflows/ci.yml`, workflow name `CI`:
+   - Triggers: `push` (all branches) and `pull_request` (all base branches; the backlog's PRs target feature branches,
+     not only `main`), plus `workflow_dispatch`.
+   - `permissions: contents: read` at the top level. No secrets are used.
+   - Job `test`, matrix: `os: [ubuntu-latest, windows-latest]` × `node: [20, 22]`; `fail-fast: false`.
+     Job display name `test (${{ matrix.os }}, node ${{ matrix.node }})`.
+   - Steps: checkout; setup-node with `cache: npm`; `npm ci`; `npm test`; `npm audit --omit=dev`.
+   - Actions pinned to full commit SHAs, with the version in a trailing comment (`# v4.2.2`).
+   - `concurrency`: one run per ref, cancelling an older run of the same ref.
+   - `timeout-minutes: 10` on the job.
+2. `.github/dependabot.yml`:
+   - `npm` at `/`, monthly, all updates grouped into one PR (`groups: monthly: patterns: ["*"]`).
+   - `github-actions` at `/`, monthly, grouped.
+3. README "Development": one line saying CI runs on every push and PR, on Linux and Windows with Node 20 and 22.
+
+## Tests
+
+- The CI run on this PR is green on all four jobs; the PR's test plan links the run.
+- Windows + Node 20 proves `npm test` works under `cmd.exe` without a glob (PR #1 review §6.2).
+
+## Out of scope
+
+- Publishing to npm; release workflows; coverage reports; branch protection (the owner's settings).
+
+## Review
