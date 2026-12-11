@@ -37,28 +37,41 @@ function envBool(value, fallback) {
   return /^(1|true|yes|on)$/i.test(String(value).trim());
 }
 
-function envInt(value, fallback) {
-  const n = parseInt(value, 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+/** A positive whole number from the environment; anything else is reported by validateConfig. */
+function envInt(env, name, fallback, invalid) {
+  const raw = env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < 1) {
+    invalid.push(`${name} must be a positive whole number (got "${raw}")`);
+    return fallback;
+  }
+  return n;
 }
 
 export function loadConfig(env = process.env) {
+  const invalid = [];
   const imapUser = env.IMAP_USER;
   const imapPass = env.IMAP_PASSWORD;
   const smtpHost = env.SMTP_HOST || env.IMAP_HOST;
+  // IMAP_AUTH_TIMEOUT is the 1.x name, kept as a fallback.
+  const connectionTimeoutVar =
+    env.IMAP_CONNECTION_TIMEOUT !== undefined ? 'IMAP_CONNECTION_TIMEOUT' : 'IMAP_AUTH_TIMEOUT';
   return {
+    invalid,
     imap: {
       host: env.IMAP_HOST,
-      port: envInt(env.IMAP_PORT, 993),
+      port: envInt(env, 'IMAP_PORT', 993, invalid),
       secure: env.IMAP_TLS !== 'false',
       user: imapUser,
       pass: imapPass,
       rejectUnauthorized: env.IMAP_TLS_REJECT_UNAUTHORIZED !== 'false',
-      connectionTimeout: envInt(env.IMAP_AUTH_TIMEOUT, 15000),
+      connectionTimeout: envInt(env, connectionTimeoutVar, 15000, invalid),
+      socketTimeout: envInt(env, 'IMAP_SOCKET_TIMEOUT', 300000, invalid),
     },
     smtp: {
       host: smtpHost,
-      port: envInt(env.SMTP_PORT, 465),
+      port: envInt(env, 'SMTP_PORT', 465, invalid),
       secure: env.SMTP_SECURE !== 'false',
       user: env.SMTP_USER || imapUser,
       pass: env.SMTP_PASSWORD || imapPass,
@@ -73,7 +86,7 @@ export function loadConfig(env = process.env) {
       sent: env.IMAP_SENT_FOLDER || null,
       trash: env.IMAP_TRASH_FOLDER || null,
     },
-    maxBodyChars: envInt(env.MAX_BODY_CHARS, 20000),
+    maxBodyChars: envInt(env, 'MAX_BODY_CHARS', 20000, invalid),
   };
 }
 
@@ -83,6 +96,7 @@ export function validateConfig(config) {
   if (!config.imap.user) missing.push('IMAP_USER');
   if (!config.imap.pass) missing.push('IMAP_PASSWORD');
   const problems = missing.length ? [`Missing required environment variables: ${missing.join(', ')}`] : [];
+  problems.push(...(config.invalid || []));
   if (!['auto', 'true', 'false'].includes(config.saveSent)) {
     problems.push(`SMTP_SAVE_SENT must be auto, true or false (got "${config.saveSent}")`);
   }
@@ -122,6 +136,23 @@ function parseLimit(value) {
   return Math.min(Math.floor(n), MAX_LIMIT);
 }
 
+function parseWholeNumber(value, field, min) {
+  const n = typeof value === 'string' && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+  if (!Number.isInteger(n) || n < min) throw new InputError(`${field} must be a whole number of at least ${min}`);
+  return n;
+}
+
+/** max_chars and offset for get_email/get_draft: validated, and max_chars capped. */
+function parseWindow(config, args) {
+  const ceiling = Math.max(config.maxBodyChars, MAX_CHARS_CEILING);
+  const maxChars =
+    args.max_chars === undefined || args.max_chars === null
+      ? config.maxBodyChars
+      : Math.min(parseWholeNumber(args.max_chars, 'max_chars', 100), ceiling);
+  const offset = args.offset === undefined || args.offset === null ? 0 : parseWholeNumber(args.offset, 'offset', 0);
+  return { maxChars, offset };
+}
+
 function parseDate(value, field) {
   if (value === undefined || value === null || value === '') return undefined;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value).trim());
@@ -152,10 +183,12 @@ async function withImap(config, fn) {
     auth: { user: config.imap.user, pass: config.imap.pass },
     tls: { rejectUnauthorized: config.imap.rejectUnauthorized },
     connectionTimeout: config.imap.connectionTimeout,
+    socketTimeout: config.imap.socketTimeout,
     logger: false,
   });
-  // Errors on an idle socket are surfaced through the awaited command instead.
-  client.on('error', () => {});
+  // An 'error' event with no listener would crash the process. The awaited command reports the
+  // failure to the caller; the event is logged to stderr for the operator.
+  client.on('error', (err) => console.error(`[imap-email-mcp] IMAP connection error: ${err?.message || err}`));
   await client.connect();
   try {
     return await fn(client);
@@ -201,11 +234,24 @@ function formatAddresses(list) {
   return list.map((a) => (a.name ? `${a.name} <${a.address}>` : a.address)).join(', ');
 }
 
+/** ISO date, or the raw header text when it isn't a parsable date (imapflow keeps those as strings). */
+function isoDate(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  const d = value instanceof Date ? value : new Date(String(value));
+  if (!Number.isNaN(d.getTime())) return d.toISOString();
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** Recipients for display: a string as given, or structured addresses formatted. */
+function displayAddresses(value) {
+  return Array.isArray(value) ? formatAddresses(value) : value;
+}
+
 function summarize(msg) {
   const e = msg.envelope || {};
   return {
     uid: msg.uid,
-    date: e.date ? new Date(e.date).toISOString() : undefined,
+    date: isoDate(e.date),
     from: formatAddresses(e.from),
     to: formatAddresses(e.to),
     subject: e.subject,
@@ -213,10 +259,20 @@ function summarize(msg) {
   };
 }
 
-/** Return the newest `limit` messages matching `query`, newest first, fetching only those. */
+/** UID SEARCH that treats a server refusal as an error, never as "no matches". */
+async function searchUids(client, query, folder) {
+  const uids = await client.search(query, { uid: true });
+  if (uids === false) throw new Error(`The server refused to search "${folder}"`);
+  return uids;
+}
+
+/**
+ * Return the `limit` most recently received messages matching `query` (highest UIDs, which follow
+ * arrival order), newest first, fetching only those.
+ */
 async function listMessages(client, folder, query, limit) {
   await client.mailboxOpen(folder, { readOnly: true });
-  const uids = (await client.search(query, { uid: true })) || [];
+  const uids = await searchUids(client, query, folder);
   const wanted = uids.sort((a, b) => a - b).slice(-limit);
   if (!wanted.length) return { total_matches: 0, messages: [] };
   const msgs = await client.fetchAll(wanted.join(','), { uid: true, envelope: true, flags: true }, { uid: true });
@@ -224,18 +280,29 @@ async function listMessages(client, folder, query, limit) {
   return { total_matches: uids.length, messages: msgs.map(summarize) };
 }
 
-function truncate(text, max) {
+/** A window of `text` from `offset`, at most `max` characters. */
+function textWindow(text, offset, max) {
   if (typeof text !== 'string') return { value: text, truncated: false };
-  if (text.length <= max) return { value: text, truncated: false };
-  return { value: text.slice(0, max), truncated: true, total: text.length };
+  const value = text.slice(offset, offset + max);
+  const end = offset + value.length;
+  return { value, truncated: end < text.length, total: text.length, nextOffset: end < text.length ? end : undefined };
 }
 
-async function readMessage(client, folder, uid, { maxChars, includeHtml }) {
+function addWindow(out, key, w, offset) {
+  out[key] = w.value;
+  if (offset > 0) out[`${key}_offset`] = offset;
+  if (w.truncated || offset > 0) out[`${key}_total_chars`] = w.total;
+  if (w.truncated) {
+    out[`${key}_truncated`] = true;
+    out[`${key}_next_offset`] = w.nextOffset;
+  }
+}
+
+async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0 }) {
   await client.mailboxOpen(folder, { readOnly: true });
   const msg = await client.fetchOne(String(uid), { uid: true, source: true, flags: true }, { uid: true });
   if (!msg || !msg.source) return null;
   const parsed = await simpleParser(msg.source);
-  const text = truncate(parsed.text || '', maxChars);
   const out = {
     uid: msg.uid,
     folder,
@@ -246,22 +313,13 @@ async function readMessage(client, folder, uid, { maxChars, includeHtml }) {
     cc: parsed.cc?.text,
     bcc: parsed.bcc?.text,
     subject: parsed.subject,
-    date: parsed.date ? parsed.date.toISOString() : undefined,
+    date: isoDate(parsed.date),
     flags: msg.flags ? [...msg.flags] : [],
     in_reply_to: parsed.inReplyTo,
-    text: text.value,
   };
-  if (text.truncated) {
-    out.text_truncated = true;
-    out.text_total_chars = text.total;
-  }
+  addWindow(out, 'text', textWindow(parsed.text || '', offset, maxChars), offset);
   if (includeHtml && parsed.html) {
-    const html = truncate(parsed.html, maxChars);
-    out.html = html.value;
-    if (html.truncated) {
-      out.html_truncated = true;
-      out.html_total_chars = html.total;
-    }
+    addWindow(out, 'html', textWindow(parsed.html, offset, maxChars), offset);
   } else if (parsed.html) {
     out.has_html = true;
   }
@@ -296,22 +354,31 @@ async function removeOne(client, uid) {
   return 'flagged-deleted';
 }
 
-/** MOVE, or COPY + UID EXPUNGE. Refused on servers with neither MOVE nor UIDPLUS. */
+const SOURCE_FLAGGED =
+  'flagged \\Deleted in the source folder (the server lacks MOVE and UIDPLUS; your mail client will purge it)';
+
+/**
+ * Move one message. With MOVE (or COPY + UID EXPUNGE under UIDPLUS) the source copy is gone.
+ * Without either, the message is copied and the source only flagged \Deleted: a plain EXPUNGE
+ * would also purge every other \Deleted message in the folder.
+ */
 async function moveOne(client, uid, target) {
-  if (!hasCap(client, 'MOVE') && !hasCap(client, 'UIDPLUS')) {
-    throw new InputError(
-      'This server supports neither MOVE nor UIDPLUS, so a move could also purge other deleted messages. Refusing.'
-    );
+  if (hasCap(client, 'MOVE') || hasCap(client, 'UIDPLUS')) {
+    const res = await client.messageMove(String(uid), target, { uid: true });
+    if (!res) throw new Error(`Server refused to move UID ${uid} to "${target}"`);
+    return { newUid: res.uidMap?.get?.(uid) || null, source: 'removed' };
   }
-  const res = await client.messageMove(String(uid), target, { uid: true });
-  if (!res) throw new Error(`Server refused to move UID ${uid} to "${target}"`);
-  const newUid = res.uidMap?.get?.(uid);
-  return newUid || null;
+  const res = await client.messageCopy(String(uid), target, { uid: true });
+  if (!res) throw new Error(`Server refused to copy UID ${uid} to "${target}"`);
+  const flagged = await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true });
+  if (!flagged) throw new Error(`Copied UID ${uid} to "${target}", but the server refused to flag the original as deleted`);
+  return { newUid: res.uidMap?.get?.(uid) || null, source: SOURCE_FLAGGED };
 }
 
+/** STORE and MOVE on a missing UID succeed silently, so every mutating tool checks first. */
 async function assertExists(client, uid, folder) {
-  const found = await client.search({ uid: String(uid) }, { uid: true });
-  if (!found || !found.includes(uid)) throw new InputError(`No message with UID ${uid} in "${folder}"`);
+  const found = await searchUids(client, { uid: String(uid) }, folder);
+  if (!found.includes(uid)) throw new InputError(`No message with UID ${uid} in "${folder}"`);
 }
 
 // ---------------------------------------------------------------------------
@@ -344,7 +411,8 @@ async function replyContext(client, folder, uid) {
     inReplyTo: messageId || undefined,
     references: references.length ? references.join(' ') : undefined,
     subject: env.subject || '',
-    to: formatAddresses(replyTo),
+    // Structured addresses: a display name is untrusted text and must never be re-parsed as an address.
+    to: (replyTo || []).filter((a) => a.address).map((a) => ({ name: a.name || '', address: a.address })),
   };
 }
 
@@ -356,7 +424,9 @@ function reSubject(subject) {
 /** Build the nodemailer message object from tool args (plus optional reply context). */
 function mailFromArgs(config, args, reply) {
   const to = oneLine(optionalString(args, 'to')) ?? reply?.to;
-  if (!to) throw new InputError('to is required (or give reply_to_uid to reply to the sender)');
+  if (!to || (Array.isArray(to) && !to.length)) {
+    throw new InputError('to is required (or give reply_to_uid to reply to the sender)');
+  }
   let subject = oneLine(optionalString(args, 'subject'));
   if (reply) subject = reSubject(subject ?? reply.subject);
   if (subject === undefined) throw new InputError('subject is required');
@@ -395,6 +465,17 @@ const folderProp = (description = 'Folder path as shown by list_folders (default
   description,
 });
 const limitProp = { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `Maximum results (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT})` };
+const MAX_CHARS_CEILING = 100000;
+const windowProps = (config) => ({
+  max_chars: {
+    type: 'integer',
+    minimum: 100,
+    maximum: Math.max(config.maxBodyChars, MAX_CHARS_CEILING),
+    description: `Characters of text/HTML to return (default ${config.maxBodyChars}, max ${Math.max(config.maxBodyChars, MAX_CHARS_CEILING)})`,
+  },
+  offset: { type: 'integer', minimum: 0, description: 'Start at this character (from text_next_offset); default 0' },
+});
+
 const composeProps = {
   to: { type: 'string', description: 'Recipient address(es), comma-separated' },
   subject: { type: 'string', description: 'Subject line' },
@@ -418,7 +499,8 @@ export function toolDefinitions(config) {
     },
     {
       name: 'list_emails',
-      description: 'List the newest emails in a folder (newest first). Filters combine.',
+      description: 'List the most recently received emails in a folder. Filters combine.' +
+        ' Newest first by arrival (server UID order), not by the Date header.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -426,20 +508,23 @@ export function toolDefinitions(config) {
           limit: limitProp,
           unseen_only: { type: 'boolean', description: 'Only unread emails' },
           since_date: { type: 'string', description: 'Only emails on or after this date (YYYY-MM-DD)' },
+          before_date: { type: 'string', description: 'Only emails before this date (YYYY-MM-DD)' },
         },
       },
       annotations: { readOnlyHint: true },
     },
     {
       name: 'get_email',
-      description: 'Read one email by UID: headers, plain text (truncated to a limit) and attachment names. Does not mark it as read.' + UNTRUSTED,
+      description:
+        'Read one email by UID: headers, plain text and attachment names. Long bodies come in windows: when ' +
+        'text_truncated is true, call again with offset = text_next_offset. Does not mark it as read.' + UNTRUSTED,
       inputSchema: {
         type: 'object',
         properties: {
           uid: uidProp(),
           folder: folderProp(),
           include_html: { type: 'boolean', description: 'Also return the HTML body (default false)' },
-          max_chars: { type: 'integer', minimum: 100, description: `Truncate text/HTML to this many characters (default ${config.maxBodyChars})` },
+          ...windowProps(config),
         },
         required: ['uid'],
       },
@@ -447,7 +532,8 @@ export function toolDefinitions(config) {
     },
     {
       name: 'search_emails',
-      description: 'Search a folder. All given criteria must match. Returns the newest matches first.',
+      description: 'Search a folder. All given criteria must match.' +
+        ' Newest first by arrival (server UID order), not by the Date header.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -466,14 +552,18 @@ export function toolDefinitions(config) {
     },
     {
       name: 'list_drafts',
-      description: 'List drafts (newest first).',
+      description: 'List drafts, most recently saved first.',
       inputSchema: { type: 'object', properties: { limit: limitProp } },
       annotations: { readOnlyHint: true },
     },
     {
       name: 'get_draft',
-      description: 'Read one draft by UID.',
-      inputSchema: { type: 'object', properties: { uid: uidProp('Draft UID (from list_drafts)') }, required: ['uid'] },
+      description: 'Read one draft by UID, including its HTML body. Long bodies come in windows, as in get_email.',
+      inputSchema: {
+        type: 'object',
+        properties: { uid: uidProp('Draft UID (from list_drafts)'), ...windowProps(config) },
+        required: ['uid'],
+      },
       annotations: { readOnlyHint: true },
     },
     {
@@ -490,7 +580,8 @@ export function toolDefinitions(config) {
         properties: { uid: uidProp('UID of the draft to replace (from list_drafts)'), ...composeProps },
         required: ['uid'],
       },
-      annotations: { readOnlyHint: false, destructiveHint: false },
+      // The old version is removed, so this is not undoable.
+      annotations: { readOnlyHint: false, destructiveHint: true },
     },
     {
       name: 'move_email',
@@ -591,7 +682,9 @@ export const handlers = {
     const query = {};
     if (args.unseen_only) query.seen = false;
     const since = parseDate(args.since_date, 'since_date');
+    const before = parseDate(args.before_date, 'before_date');
     if (since) query.since = since;
+    if (before) query.before = before;
     if (!Object.keys(query).length) query.all = true;
     return withImap(config, (client) => listMessages(client, folder, query, limit));
   },
@@ -599,9 +692,9 @@ export const handlers = {
   async get_email(config, args) {
     const uid = parseUid(args.uid);
     const folder = parseFolder(args.folder, 'INBOX');
-    const maxChars = args.max_chars ? Math.max(100, Math.floor(Number(args.max_chars))) : config.maxBodyChars;
+    const { maxChars, offset } = parseWindow(config, args);
     return withImap(config, async (client) => {
-      const msg = await readMessage(client, folder, uid, { maxChars, includeHtml: !!args.include_html });
+      const msg = await readMessage(client, folder, uid, { maxChars, offset, includeHtml: !!args.include_html });
       if (!msg) throw new InputError(`No message with UID ${uid} in "${folder}"`);
       return publicMessage(msg);
     });
@@ -633,9 +726,10 @@ export const handlers = {
 
   async get_draft(config, args) {
     const uid = parseUid(args.uid);
+    const { maxChars, offset } = parseWindow(config, args);
     return withImap(config, async (client) => {
       const folder = await requireSpecialFolder(client, config, 'drafts');
-      const msg = await readMessage(client, folder, uid, { maxChars: config.maxBodyChars, includeHtml: true });
+      const msg = await readMessage(client, folder, uid, { maxChars, offset, includeHtml: true });
       if (!msg) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
       return publicMessage(msg);
     });
@@ -648,7 +742,7 @@ export const handlers = {
       const raw = await buildRaw(mail, { keepBcc: true });
       const res = await client.append(folder, raw, ['\\Draft', '\\Seen'], mail.date);
       if (!res) throw new Error(`Server refused to save the draft in "${folder}"`);
-      return { created: true, folder, uid: res.uid ?? null, subject: mail.subject, to: mail.to };
+      return { created: true, folder, uid: res.uid ?? null, subject: mail.subject, to: displayAddresses(mail.to) };
     });
   },
 
@@ -698,8 +792,8 @@ export const handlers = {
     return withImap(config, async (client) => {
       await client.mailboxOpen(source);
       await assertExists(client, uid, source);
-      const newUid = await moveOne(client, uid, target);
-      return { moved: true, uid, from: source, to: target, new_uid: newUid };
+      const moved = await moveOne(client, uid, target);
+      return { moved: true, uid, from: source, to: target, new_uid: moved.newUid, source_message: moved.source };
     });
   },
 
@@ -751,8 +845,16 @@ export const handlers = {
             (config.allowPermanentDelete ? ' Use permanent=true to remove it for good.' : ' Permanent deletion is disabled.')
         );
       }
-      const newUid = await moveOne(client, uid, trash);
-      return { deleted: true, permanent: false, uid, folder, moved_to: trash, new_uid: newUid };
+      const moved = await moveOne(client, uid, trash);
+      return {
+        deleted: true,
+        permanent: false,
+        uid,
+        folder,
+        moved_to: trash,
+        new_uid: moved.newUid,
+        source_message: moved.source,
+      };
     });
   },
 

@@ -120,10 +120,13 @@ Add to your config file:
 | `IMAP_PORT` | `993` | IMAP port |
 | `IMAP_TLS` | `true` | Use TLS from the start (`false` = plain connection upgraded with STARTTLS when offered) |
 | `IMAP_TLS_REJECT_UNAUTHORIZED` | `true` | Set `false` only for a server with a self-signed certificate |
+| `IMAP_CONNECTION_TIMEOUT` | `15000` | Milliseconds to wait for the IMAP server to connect (the 1.x name `IMAP_AUTH_TIMEOUT` still works) |
+| `IMAP_SOCKET_TIMEOUT` | `300000` | Milliseconds without any data before a stalled IMAP command is given up |
 | `SMTP_HOST` | Same as IMAP_HOST | SMTP server hostname |
 | `SMTP_PORT` | `465` | SMTP port |
 | `SMTP_SECURE` | `true` | Use secure SMTP |
 | `SMTP_USER` / `SMTP_PASSWORD` | IMAP values | SMTP login, if different |
+| `SMTP_TLS_REJECT_UNAUTHORIZED` | `true` | Set `false` only for an SMTP server with a self-signed certificate |
 | `EMAIL_FROM` | `SMTP_USER` or `IMAP_USER` | From header, e.g. `"Your Name <you@example.com>"` |
 | `ALLOW_SEND` | `false` | `true` adds the `send_email` tool |
 | `ALLOW_PERMANENT_DELETE` | `false` | `true` lets `delete_email` remove mail for good (`permanent: true`) |
@@ -146,11 +149,11 @@ Add to your config file:
 | Tool | Description |
 |------|-------------|
 | `list_folders` | List folders with their special use (Drafts, Sent, Trash...) |
-| `list_emails` | Newest emails in a folder; `unseen_only` and `since_date` combine |
-| `get_email` | Read one email (text, optional HTML, attachment names); does not mark it read |
+| `list_emails` | Most recently received emails in a folder; `unseen_only`, `since_date` and `before_date` combine |
+| `get_email` | Read one email (text, optional HTML, attachment names); long bodies are read in windows (`max_chars`, `offset`); does not mark it read |
 | `search_emails` | Search by subject, from, to, body, dates, unread |
 | `list_drafts` | List drafts |
-| `get_draft` | Read one draft |
+| `get_draft` | Read one draft, with its HTML |
 | `create_draft` | New draft; `reply_to_uid` makes it a threaded reply |
 | `update_draft` | Replace a draft; omitted fields keep their values |
 | `move_email` | Move one email to another folder |
@@ -186,23 +189,28 @@ Once configured, use natural language:
 - The server uses the folder's SPECIAL-USE flag, then common names (`Drafts`, `Sent Items`, `Deleted Items`...)
 - Run `list_folders` and set `IMAP_DRAFTS_FOLDER`, `IMAP_SENT_FOLDER` or `IMAP_TRASH_FOLDER` to the right path
 
-**"supports neither MOVE nor UIDPLUS" / "lacks UIDPLUS"**
-- Your server can only delete by purging every message marked deleted in the folder, which could remove mail another client marked. The server refuses rather than risk it; delete from your mail client instead.
+**"flagged \Deleted in the source folder" / "lacks UIDPLUS"**
+- Your server has neither MOVE nor UIDPLUS, so it can only remove a message by purging every message marked deleted in the folder, which could remove mail another client marked. Moves and deletes therefore copy the message and only flag the original as deleted; your mail client purges it later. Permanent deletion is refused on these servers.
+
+**Invalid setting at startup** (`... must be a positive whole number`)
+- A numeric setting (port, timeout, `MAX_BODY_CHARS`) has a value that isn't a positive whole number. Fix or remove it.
 
 **Connection timeout**
 - Check your `IMAP_HOST` is correct
 - Verify port 993 is not blocked by firewall
+- A slow server may need a longer `IMAP_CONNECTION_TIMEOUT` (milliseconds)
 
 ## What changed in 2.0
 
 - **Breaking:** `send_email` is hidden unless `ALLOW_SEND=true`; `delete_email` moves to Trash instead of purging. Node.js 20+ is required.
 - UIDs are validated, so `1:*` can no longer flag or delete a whole folder.
-- Deleting or replacing one message never purges other messages marked deleted (UID EXPUNGE, or a refusal).
+- Deleting, moving or replacing one message never purges other messages marked deleted (UID EXPUNGE where the server supports it; otherwise the original is only flagged).
 - `update_draft` saves the new draft before removing the old one, and keeps fields you leave out.
 - Gmail and `.`-separated servers work: folder paths and Drafts/Sent/Trash come from the server, not hard-coded names.
 - Headers are encoded by nodemailer: no header injection, non-ASCII subjects display correctly.
 - `list_emails` fetches only the messages it returns; filters combine.
-- `get_email` truncates long bodies and returns HTML only on request.
+- `get_email` returns long bodies in windows (`max_chars`, capped at 100,000, plus `offset`) and HTML only on request.
+- A server refusal of SEARCH is reported as an error, not as "no messages"; a malformed `Date:` header no longer breaks listings; numeric settings are validated at startup.
 - New: threaded replies (`reply_to_uid`), `move_email`, `mark_email`, Sent-folder copies.
 - Dependencies: `imap-simple`/`imap` (unmaintained) replaced by `imapflow`; nodemailer 6 → 10 (clears 20+ advisories). `npm audit` is clean.
 
