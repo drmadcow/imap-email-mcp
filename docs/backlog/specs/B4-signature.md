@@ -81,3 +81,9 @@ README configuration row and a short "Signature" section; `.env.example` line.
 | §5 `~` not expanded | Fixed: README says so |
 | §5 symlinks, sync read, delimiter space, test isolation | Notes, no finding |
 | §6 `send_email` tools row doesn't mention the signature or the Sent copy | Fixed |
+
+#### Leftover nits (fix check 1)
+
+- N1: `textHasSignature` counts any `-- ` line (`server.js:700`), so a new body with its own `-- ` divider gets no text signature while its HTML (no `<br>-- <br>`) is signed; either compare with the stored draft's own block or say so in `README.md:177`, and pin the divider case.
+- N2: the signature-block match is this server's spelling only (`server.js:700`, `:704`): a `--` line without the trailing space or `<br/>` breaks aren't counted, so such a block gets a second one; accept `-- ?` and `<br ?/?>` or record the limit, with a test.
+- F2: a new `body` with a kept `html` (or the reverse) can carry two different signatures after the file changed; by design (a kept part is never touched), but `README.md:177` should say so in one clause.
