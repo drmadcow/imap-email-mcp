@@ -82,3 +82,12 @@ README tools table and Safety section ("draft, review, then `send_draft`"); `.en
 | F6 `accepted`/`rejected` unpinned | Fixed: the main send test asserts `accepted` is the envelope addresses and `rejected` is empty (pins current behaviour). |
 | F7 two concurrent calls for one draft both send | Defect, fixed rather than recorded: `send_draft` claims the draft (IMAP host, port, user, UID) before its first await and refuses a second call while the first runs ("already being sent by another send_draft call"). New test: two calls via `Promise.all` put one message on the wire (two without the fix). Known limit: two separate server processes on one mailbox can still both send. |
 | (review stage) an SMTP error after DATA was transmitted (timeout or dropped connection before the 250 reply) | Recorded for the owner, not changed: the tool errors and the draft is untouched, so a retry could send a message the server did in fact accept. `send_email` has the same ambiguity; a wording change for network errors would cover both tools. |
+
+#### Leftover nits (fix check 1)
+
+- N1 `README.md:197`: "the result is not `partial`" for a flagged draft is wrong when the Sent copy also failed (`server.js:1231`, `copyFailed || draftLeft`); no test covers the overlap.
+- N2 `docs/backlog/specs/B2-send-draft.md:42` ("over 25 MB") and `docs/backlog/specs/B10-attachments-outbox.md:28` ("25 MB, B2") still say MB, not MiB.
+- N3 `server.js` send_draft description hard-codes "25 MiB" instead of deriving it from `MAX_SEND_BYTES`, so the bounds test can go stale-green.
+- N4 `test/server.test.js:575-576` pins only the all-accepted `accepted`/`rejected` shape; the keys are undocumented in README and the description.
+- N5 `server.js:1166-1173`: the in-flight claim covers send_draft against send_draft only, and its key names no folder; the spec records only the two-process limit.
+- N6 this spec: the SMTP-after-DATA ambiguity sits only in the step-2 table, not here, so the leftover sweep would miss it; it is listed here: an SMTP network error after DATA leaves the draft untouched and a retry could send twice (`send_email` too).
