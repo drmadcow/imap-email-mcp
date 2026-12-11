@@ -97,7 +97,7 @@ Add to your config file:
 
 - **Read emails** - List and read emails from any folder, without marking them read
 - **Search** - Search by subject, sender, recipient, body, date and unread status
-- **Compose** - Create and update drafts, including threaded replies (reply-all, with the original quoted)
+- **Compose** - Create and update drafts, including threaded replies (reply-all, with the original quoted), signed from a signature file you edit
 - **Organize** - Move emails between folders, mark read/unread and flagged
 - **Delete** - Move to Trash (permanent deletion only when enabled)
 - **Send** - Optional (`ALLOW_SEND=true`): send a new email, or send a draft you reviewed exactly as saved; copies sent mail to your Sent folder
@@ -133,6 +133,7 @@ Add to your config file:
 | `SMTP_SAVE_SENT` | `auto` | Copy sent mail to Sent: `auto` skips Gmail and Outlook/Office 365 (they file it themselves), `true` always, `false` never |
 | `IMAP_DRAFTS_FOLDER` / `IMAP_SENT_FOLDER` / `IMAP_TRASH_FOLDER` | auto-detected | Folder path, if detection picks the wrong one |
 | `MAX_BODY_CHARS` | `20000` | Default window for `get_email`/`get_draft` text and HTML, in characters (100 to 100,000) |
+| `SIGNATURE_FILE` | none | Path to a UTF-8 text file (at most 10 KB) appended as your signature to new mail and replies; see [Signature](#signature) |
 
 ### Provider Settings
 
@@ -154,8 +155,8 @@ Add to your config file:
 | `search_emails` | Search by subject, from, to, body, dates, unread |
 | `list_drafts` | List drafts |
 | `get_draft` | Read one draft, with its HTML |
-| `create_draft` | New draft; `reply_to_uid` makes it a threaded reply that quotes the original's text (`quote_original: false` to leave it out); `reply_all: true` also addresses the original's To and Cc, leaving out your own addresses |
-| `update_draft` | Replace a draft; omitted fields keep their values |
+| `create_draft` | New draft; `reply_to_uid` makes it a threaded reply that quotes the original's text (`quote_original: false` to leave it out); `reply_all: true` also addresses the original's To and Cc, leaving out your own addresses; signed from `SIGNATURE_FILE` when set (`signature: false` to leave it out) |
+| `update_draft` | Replace a draft; omitted fields keep their values; a new body gets the signature unless it already has it |
 | `move_email` | Move one email to another folder |
 | `mark_email` | Mark read/unread, flagged/unflagged |
 | `delete_email` | Move one email to Trash (`permanent: true` only with `ALLOW_PERMANENT_DELETE`) |
@@ -165,6 +166,17 @@ Add to your config file:
 Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
 
 **Replies.** With `reply_to_uid`, To is the original's Reply-To (or From); `reply_all: true` adds its To, and Cc gets its Cc. Your own addresses (the address in `EMAIL_FROM`, `SMTP_USER` and `IMAP_USER`) are left out and each address appears once; if only Cc is left, its first address moves to To. An explicit `to` or `cc` replaces that computed field. Recipients come from the original's address headers, never from its text or display names. The original's plain text is quoted below your body (`On <date>, <sender> wrote:`, each line prefixed `> `, at most 50,000 characters, counted as Unicode code points); with `html`, the same text is added as escaped HTML (the attribution in a `<p>`, the text in a `<blockquote>`). The original's HTML is never copied, so its remote images and scripts stay out of your mail.
+
+### Signature
+
+Set `SIGNATURE_FILE` to a UTF-8 text file (at most 10 KB) and `create_draft` and `send_email` append it to every message, new mail and replies:
+
+- Plain text: your body, a blank line, `-- ` (the standard delimiter, with its trailing space), then the signature. With `html`, the HTML gets `<br><br>-- <br>` and the signature HTML-escaped, its line breaks as `<br>`.
+- In a reply the order is your body, the signature, then the quoted original, so the signature sits under what you wrote rather than at the end of the thread.
+- The file is read on every compose, so edits apply without a restart. Its CRLF or LF line breaks follow the body's, a leading BOM and trailing newlines are dropped, and an empty file means no signature.
+- `signature: false` leaves it out of one message. `update_draft` with a new `body` (or `html`) appends it unless that body already has it (the signature's lines as whole lines; in HTML, the block above), so editing a draft's own text never stacks signatures; without a new body the saved one is kept as is. `send_draft` sends the draft as saved and adds nothing.
+- The path is your setting only: no tool argument or email content can choose it. At startup a missing, unreadable, non-UTF-8 or over-10 KB file stops the server; if the file goes missing later, a compose is an error naming `SIGNATURE_FILE`, and nothing is saved or sent without the signature.
+- A relative path is taken from the directory the server starts in; an absolute path is safer in MCP client configs.
 
 ## Usage Examples
 
@@ -218,6 +230,9 @@ Once configured, use natural language:
 **Invalid setting at startup** (`... must be a positive whole number`)
 - A numeric setting (port, timeout, `MAX_BODY_CHARS`) has a value that isn't a positive whole number, or `MAX_BODY_CHARS` is outside 100 to 100,000. Fix or remove it.
 
+**`SIGNATURE_FILE "..." does not exist`** (or `is not a file`, `can't be read`, `is not UTF-8 text`, `is ... bytes; the most is 10240`)
+- At startup the server stops; in `create_draft`, `update_draft` or `send_email` nothing was saved or sent. Fix the file (or the path), or give `signature: false` for a message that should go out unsigned.
+
 **Connection timeout**
 - Check your `IMAP_HOST` is correct
 - Verify port 993 is not blocked by firewall
@@ -242,6 +257,7 @@ Once configured, use natural language:
 - CI on GitHub Actions runs the tests and `npm audit --omit=dev` on every push and pull request; Dependabot proposes dependency and action updates monthly.
 - New: `send_draft` (with `ALLOW_SEND`) sends a saved draft exactly as written, then removes it from Drafts: draft, review, then send. Only `Date` changes; `Bcc` goes in the envelope, not the headers; drafts over 25 MiB (26,214,400 bytes) are refused.
 - Replies (`create_draft`/`send_email` with `reply_to_uid`) quote the original's text by default (`quote_original: false` to leave it out), and `reply_all: true` also addresses the original's To and Cc. Your own addresses are never a computed recipient, so a reply to a message only you are on is now an error asking for `to`.
+- New: `SIGNATURE_FILE` appends your signature to new mail and replies (`create_draft`, `send_email`, and `update_draft` with a new body), below the body and above the quote; `signature: false` leaves it out. See [Signature](#signature).
 
 ## Development
 

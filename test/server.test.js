@@ -4,7 +4,10 @@
 //   plain - "." separator, INBOX.Drafts/Sent/Trash, no SPECIAL-USE, UIDPLUS or MOVE
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import { SMTPServer } from 'smtp-server';
@@ -874,6 +877,150 @@ for (const layout of Object.keys(LAYOUTS)) {
   });
 }
 
+// SIGNATURE_FILE, on a mailbox of its own so its drafts don't crowd the shared one's listings.
+for (const layout of Object.keys(LAYOUTS)) {
+  const L = LAYOUTS[layout];
+  describe(`${layout} layout: signature`, () => {
+    describe('signature (SIGNATURE_FILE)', () => {
+      let imap;
+      let port;
+      let dir;
+      let sigFile;
+      let client;
+      // CRLF line breaks and a trailing newline, both normalised away; <b> must come out escaped in HTML.
+      const SIG = 'Daryl Q\r\n<b>WebSpider</b> & co\r\n';
+      before(async () => {
+        imap = await startImap(layout);
+        port = imap.address().port;
+        dir = mkdtempSync(join(tmpdir(), 'imap-mcp-sig-'));
+        sigFile = join(dir, 'signature.txt');
+        writeFileSync(sigFile, SIG);
+        client = await connectMcp(envFor(port, { SIGNATURE_FILE: sigFile }));
+      });
+      after(async () => {
+        await client.close();
+        await new Promise((resolve) => imap.close(resolve));
+        rmSync(dir, { recursive: true, force: true });
+      });
+      // The newest live draft with this subject (without UIDPLUS a replaced draft stays, flagged \\Deleted).
+      const draft = async (subject) =>
+        (await inspect(port, L.drafts)).filter((m) => m.parsed.subject === subject && !m.flags.includes('\\Deleted')).at(-1);
+      const text = (m) => m.parsed.text.replace(/\n$/, '');
+
+      it('create_draft appends it after "-- ": text as written, HTML escaped with <br> line breaks', async () => {
+        const res = await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig plain', body: 'Hello\n\n' });
+        assert.ok(!res.error, res.error);
+        assert.equal(text(await draft('sig plain')), 'Hello\n\n-- \nDaryl Q\n<b>WebSpider</b> & co');
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig html', body: 'Hi', html: '<p>Hi</p>' });
+        const d = await draft('sig html');
+        assert.equal(d.parsed.html, '<p>Hi</p><br><br>-- <br>Daryl Q<br>&lt;b&gt;WebSpider&lt;/b&gt; &amp; co');
+        assert.equal(text(d), 'Hi\n\n-- \nDaryl Q\n<b>WebSpider</b> & co');
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig only' });
+        assert.equal(text(await draft('sig only')), '-- \nDaryl Q\n<b>WebSpider</b> & co', 'no body: the signature alone');
+      });
+
+      it('reads the file on every compose, and signature: false leaves it out', async () => {
+        writeFileSync(sigFile, 'Edited sig\n');
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig edited', body: 'B' });
+        assert.equal(text(await draft('sig edited')), 'B\n\n-- \nEdited sig');
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig off', body: 'B', html: '<p>B</p>', signature: false });
+        const off = await draft('sig off');
+        assert.equal(text(off), 'B');
+        assert.equal(off.parsed.html, '<p>B</p>');
+        assert.match((await call(client, 'create_draft', { to: 'a@example.com', subject: 's', signature: 'no' })).error, /signature must be true or false/);
+        writeFileSync(sigFile, SIG);
+      });
+
+      it('update_draft: a new body gets it once, a body that has it gets no second, a kept body stays as saved', async () => {
+        const created = await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig upd', body: 'First', html: '<p>First</p>' });
+        assert.ok(!created.error, created.error);
+        const saved = await call(client, 'get_draft', { uid: (await draft('sig upd')).uid });
+        // The draft's own body, edited: it already holds the signature.
+        const edited = saved.text.replace('First', 'Second');
+        const u1 = await call(client, 'update_draft', { uid: (await draft('sig upd')).uid, body: edited, html: saved.html.replace('First', 'Second') });
+        assert.ok(!u1.error, u1.error);
+        let d = await draft('sig upd');
+        assert.equal(text(d), 'Second\n\n-- \nDaryl Q\n<b>WebSpider</b> & co', 'one signature, not two');
+        assert.equal(d.parsed.html, '<p>Second</p><br><br>-- <br>Daryl Q<br>&lt;b&gt;WebSpider&lt;/b&gt; &amp; co');
+        await call(client, 'update_draft', { uid: d.uid, body: 'Third' });
+        d = await draft('sig upd');
+        assert.equal(text(d), 'Third\n\n-- \nDaryl Q\n<b>WebSpider</b> & co', 'a new body without it gets it');
+        assert.equal(d.parsed.html, '<p>Second</p><br><br>-- <br>Daryl Q<br>&lt;b&gt;WebSpider&lt;/b&gt; &amp; co', 'the kept HTML is not signed again');
+        await call(client, 'update_draft', { uid: d.uid, subject: 'sig upd 2' });
+        assert.equal(text(await draft('sig upd 2')), 'Third\n\n-- \nDaryl Q\n<b>WebSpider</b> & co', 'no new body: kept as stored');
+        await call(client, 'update_draft', { uid: (await draft('sig upd 2')).uid, body: 'Fourth', signature: false });
+        assert.equal(text(await draft('sig upd 2')), 'Fourth');
+        // A line that merely contains the signature's text is not the signature.
+        writeFileSync(sigFile, 'Daryl\n');
+        await call(client, 'update_draft', { uid: (await draft('sig upd 2')).uid, body: 'Thanks, Daryl' });
+        assert.equal(text(await draft('sig upd 2')), 'Thanks, Daryl\n\n-- \nDaryl');
+        writeFileSync(sigFile, SIG);
+      });
+
+      it('a reply is body, signature, then the quote', async () => {
+        await call(client, 'create_draft', { reply_to_uid: 4, reply_to_folder: L.odd, subject: 'sig reply', body: 'Thanks', html: '<p>Thanks</p>' });
+        const d = await draft('Re: sig reply');
+        assert.equal(
+          text(d),
+          'Thanks\n\n-- \nDaryl Q\n<b>WebSpider</b> & co\n\nOn Tue, 02 Jun 2026 09:30:00 +0000, Sam wrote:\n> Line one\n> \n> Line three'
+        );
+        assert.ok(
+          d.parsed.html.startsWith('<p>Thanks</p><br><br>-- <br>Daryl Q<br>&lt;b&gt;WebSpider&lt;/b&gt; &amp; co<p>On Tue, 02 Jun 2026'),
+          d.parsed.html
+        );
+      });
+
+      it('a file that is gone makes the compose an error naming SIGNATURE_FILE; nothing is saved or sent', async () => {
+        rmSync(sigFile);
+        try {
+          const res = await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig gone', body: 'B' });
+          assert.match(res.error, /SIGNATURE_FILE ".*signature\.txt" does not exist\. Nothing was saved or sent/);
+          assert.equal(await draft('sig gone'), undefined);
+          assert.ok(!(await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig gone', body: 'B', signature: false })).error);
+          const kept = await draft('sig gone');
+          assert.match((await call(client, 'update_draft', { uid: kept.uid, body: 'C' })).error, /SIGNATURE_FILE .* does not exist/);
+          assert.equal(text(await draft('sig gone')), 'B', 'the draft is unchanged');
+          const smtp = await startSmtp();
+          const sender = await connectMcp(
+            envFor(port, { SIGNATURE_FILE: sigFile, ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
+          );
+          try {
+            assert.match((await call(sender, 'send_email', { to: 'a@example.com', subject: 's', body: 'B' })).error, /SIGNATURE_FILE .* does not exist/);
+            assert.equal(smtp.received.length, 0, 'never sent without the signature');
+          } finally {
+            await sender.close();
+            await new Promise((resolve) => smtp.server.close(resolve));
+          }
+        } finally {
+          writeFileSync(sigFile, SIG);
+        }
+      });
+
+      it('send_email signs the mail and its Sent copy; send_draft sends the draft as stored, unsigned', async () => {
+        const smtp = await startSmtp();
+        const sender = await connectMcp(
+          envFor(port, { SIGNATURE_FILE: sigFile, ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
+        );
+        try {
+          const res = await call(sender, 'send_email', { to: 'a@example.com', subject: 'sig sent', body: 'Sent body' });
+          assert.ok(res.sent, res.error);
+          const signed = 'Sent body\n\n-- \nDaryl Q\n<b>WebSpider</b> & co';
+          assert.equal((await simpleParser(smtp.received.at(-1).raw)).text.replace(/\n$/, ''), signed);
+          const copy = (await inspect(port, L.sent)).find((m) => m.parsed.messageId === res.message_id);
+          assert.equal(text(copy), signed, 'the Sent copy is signed too');
+          await call(sender, 'create_draft', { to: 'a@example.com', subject: 'sig draft', body: 'As stored', signature: false });
+          const sent = await call(sender, 'send_draft', { uid: (await draft('sig draft')).uid });
+          assert.ok(sent.sent, sent.error);
+          assert.equal((await simpleParser(smtp.received.at(-1).raw)).text.replace(/\n$/, ''), 'As stored', 'send_draft adds no signature');
+        } finally {
+          await sender.close();
+          await new Promise((resolve) => smtp.server.close(resolve));
+        }
+      });
+    });
+  });
+}
+
 describe('send_draft after the send', () => {
   const run = async (plugins, test, { mutate } = {}) => {
     const imap = await startImap('gmail', plugins);
@@ -1061,6 +1208,44 @@ describe('configuration', () => {
       assert.equal(props.quote_original.type, 'boolean', name);
       assert.match(props.quote_original.description, /at most 50,000 characters.*Default true/);
     }
+  });
+
+  it('SIGNATURE_FILE at startup: a missing, unreadable, non-UTF-8 or over-10 KB file is reported', async () => {
+    const { loadConfig: load, validateConfig } = await import('../server.js');
+    const dir = mkdtempSync(join(tmpdir(), 'imap-mcp-sigcfg-'));
+    try {
+      const file = (name, data) => {
+        const f = join(dir, name);
+        writeFileSync(f, data);
+        return f;
+      };
+      const check = (path) => validateConfig(load({ ...base, SIGNATURE_FILE: path }));
+      assert.deepEqual(validateConfig(load({ ...base, SIGNATURE_FILE: '  ' })), [], 'blank is unset');
+      assert.equal(load(base).signatureFile, null);
+      assert.deepEqual(check(file('ok.txt', 'Me\n')), []);
+      assert.deepEqual(check(file('max.txt', 'x'.repeat(10240))), [], 'exactly 10 KB is allowed');
+      assert.deepEqual(check(file('empty.txt', '')), [], 'an empty file is allowed (no signature)');
+      const missing = join(dir, 'missing.txt');
+      assert.deepEqual(check(missing), [`SIGNATURE_FILE "${missing}" does not exist`]);
+      const big = file('big.txt', 'x'.repeat(10241));
+      assert.deepEqual(check(big), [`SIGNATURE_FILE "${big}" is 10241 bytes; the most is 10240 (10 KB)`]);
+      assert.deepEqual(check(dir), [`SIGNATURE_FILE "${dir}" is not a file`]);
+      const latin1 = file('latin1.txt', Buffer.from([0x43, 0x61, 0x66, 0xe9]));
+      assert.deepEqual(check(latin1), [`SIGNATURE_FILE "${latin1}" is not UTF-8 text`]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('create_draft, update_draft and send_email take signature as a boolean', async () => {
+    const { loadConfig: load, toolDefinitions } = await import('../server.js');
+    const tools = toolDefinitions(load({ ...base, ALLOW_SEND: 'true' }));
+    for (const name of ['create_draft', 'update_draft', 'send_email']) {
+      const prop = tools.find((t) => t.name === name).inputSchema.properties.signature;
+      assert.equal(prop?.type, 'boolean', name);
+      assert.match(prop.description, /SIGNATURE_FILE.*Default true; false leaves it out/, name);
+    }
+    assert.equal(tools.find((t) => t.name === 'send_draft').inputSchema.properties.signature, undefined, 'send_draft sends as stored');
   });
 
   it('IMAP_CONNECTION_TIMEOUT wins over the old IMAP_AUTH_TIMEOUT name', async () => {
