@@ -384,14 +384,20 @@ async function originalState(client, uid) {
   }
 }
 
-/** move_email's and delete_email's source_message for each state moveOne returns. */
+/**
+ * move_email's and delete_email's source_message for each state moveOne returns. The descriptions quote the
+ * 'flagged-deleted' entry through quotedKey when the tool list is built, so this map must keep that entry.
+ */
 const SOURCE_MESSAGES = {
   removed: 'removed',
   'flagged-deleted': 'flagged \\Deleted in the source folder, not removed (your mail client will purge it)',
   'not-flagged': 'still in the source folder: copied, but the server refused to flag the original as deleted (do not retry)',
 };
 
-/** update_draft's old_draft for each state removeOne returns. */
+/**
+ * update_draft's old_draft for each state removeOne returns. Its description quotes the 'flagged-deleted' entry
+ * through quotedKey when the tool list is built, so this map must keep that entry.
+ */
 const OLD_DRAFT_MESSAGES = {
   removed: 'removed',
   'flagged-deleted': 'flagged \\Deleted, not removed (your mail client will purge it)',

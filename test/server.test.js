@@ -153,6 +153,17 @@ async function call(client, name, args = {}) {
   }
 }
 
+/**
+ * A description quotes a flagged result as `<field> of "<key>"`, where the key is the value up to its parenthetical
+ * advice, " (…)" (server.js's quotedKey). Pins that the tool's description quotes one, and that it is the real value.
+ */
+async function assertQuotesValue(mcp, tool, field, value) {
+  const { description } = (await mcp.listTools()).tools.find((t) => t.name === tool);
+  const quoted = description.match(new RegExp(`${field} of "([^"]+)"`));
+  assert.ok(quoted, `${tool}'s description must quote the flagged ${field}`);
+  assert.ok(value.startsWith(`${quoted[1]} (`), `${tool}: the quoted ${field} "${quoted[1]}" is the real value up to " ("`);
+}
+
 async function inspect(port, folder) {
   const c = new ImapFlow({ host: '127.0.0.1', port, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
   await c.connect();
@@ -690,8 +701,7 @@ describe('servers that refuse part of a move', () => {
       assert.ok(!updated.error, updated.error);
       assert.equal(updated.updated, true);
       assert.match(updated.old_draft, /flagged \\Deleted, not removed/);
-      const draftKey = (await mcp.listTools()).tools.find((t) => t.name === 'update_draft').description.match(/old_draft of "([^"]+)"/)[1];
-      assert.ok(updated.old_draft.startsWith(`${draftKey} (`), `the quoted key "${draftKey}" is the real old_draft up to " ("`);
+      await assertQuotesValue(mcp, 'update_draft', 'old_draft', updated.old_draft);
     });
   });
 
@@ -707,10 +717,7 @@ describe('servers that refuse part of a move', () => {
       assert.ok(!moved.error, moved.error);
       assert.deepEqual([moved.moved, moved.partial], [true, undefined]);
       assert.match(moved.source_message, /^flagged \\Deleted in the source folder, not removed/);
-      const description = (await mcp.listTools()).tools.find((t) => t.name === 'move_email').description;
-      // the description quotes the message up to its parenthetical advice (quotedKey); pin that split here
-      const key = description.match(/source_message of "([^"]+)"/)[1];
-      assert.ok(moved.source_message.startsWith(`${key} (`), `the quoted key "${key}" is the real message up to " ("`);
+      await assertQuotesValue(mcp, 'move_email', 'source_message', moved.source_message);
       const inbox = await inspect(port, 'INBOX');
       assert.ok(inbox.find((m) => m.uid === 9).flags.includes('\\Deleted'), 'flagged, not expunged');
       assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
