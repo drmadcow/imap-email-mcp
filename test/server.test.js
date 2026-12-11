@@ -161,14 +161,16 @@ async function call(client, name, args = {}) {
  * are in no map.
  */
 async function assertQuotesValue(mcp, tool, field, value) {
+  // failure messages show arguments only through show(): it never calls a user toString and stays short
+  const show = (v) => (typeof v === 'string' ? JSON.stringify(v.length > 80 ? `${v.slice(0, 80)}...` : v) : `<${v === null ? 'null' : typeof v}>`);
   const found = (await mcp.listTools()).tools.find((t) => t.name === tool);
   assert.ok(found, `${tool} must be in the tool list`);
-  assert.ok(typeof field === 'string' && typeof value === 'string', `${tool}: field and value must be strings, got ${typeof field} and ${typeof value} for field ${String(field)}`);
+  assert.ok(typeof field === 'string' && typeof value === 'string', `${tool}: field and value must be strings, got field ${show(field)} and value ${show(value)}`);
   const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const hits = [...found.description.matchAll(new RegExp(`${escaped} of "([^"]+)"`, 'g'))];
   assert.equal(hits.length, 1, `${tool}'s description must quote the flagged ${field} exactly once; found ${hits.length}: ${JSON.stringify(hits.map((m) => m[1]))}`);
   const key = hits[0][1];
-  assert.ok(value.startsWith(`${key} (`), `${tool}: the quoted ${field} "${key}" is the real value up to " ("; got ${JSON.stringify(value)}`);
+  assert.ok(value.startsWith(`${key} (`), `${tool}: the quoted ${field} "${key}" is the real value up to " ("; got ${show(value)}`);
 }
 
 async function inspect(port, folder) {
