@@ -106,3 +106,16 @@ entries gain `index` (stable order) and `embedded: true` for embedded images.
 | Nit: `list_drafts` lacks the untrusted-content note | Fixed: description carries `UNTRUSTED`; description test |
 | Nit: `update_draft` fetches an unused BODYSTRUCTURE | Fixed (see F3) |
 | Nit: the size lookup's `partId` match | No action: pi's probe confirms mailparser's `partId` is the IMAP part number |
+
+### B6 review (PR #7), step 2 (after fix check 1)
+
+| Finding | Outcome |
+|---|---|
+| N1 (defect): `has_attachment` treated a message whose structure the server didn't give as checked, so `true` and `false` both came back empty with nothing said | Fixed: such a message is counted in `structure_unavailable` (`scanAttachments`, `scanResult`), never as a match or a non-match; description and README say so. The no-structure test now runs both `has_attachment: true` and `false` and expects `structure_unavailable: 11` (red on the old code) |
+
+#### Leftover nits (fix check 1)
+
+- N2: `server.js:1440`, `:1510`, `README.md:170` the descriptions promise `index`/`embedded`; say the no-structure fallback (`attachmentList`) lists mailparser's attachments without them (an embedded image then shows as a plain attachment).
+- N3: `test/server.test.js` (scan-cap test) the skip's `scan.capped = true` in `searchAllFolders` has no test of its own; add a fixture whose folder's matches exactly use up the budget.
+- N4: `docs/backlog/specs/B6-listing-search.md:95` the F6 row's counts (25 fail / 108 pass of 133) are the pre-fix head's; say so.
+- N5: `server.js:834` with `structure: false` `readMessage` still builds the (fallback) attachment list `update_draft` never shows; skip it, and keep "no structure asked" apart from "the server gave none".

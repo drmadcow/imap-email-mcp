@@ -1385,6 +1385,12 @@ describe('listing and all_folders on awkward accounts', () => {
       const res = await call(mcp, 'list_emails', { limit: 100 });
       assert.equal(res.messages.length, 11);
       assert.ok(res.messages.every((m) => !('has_attachments' in m) && m.preview === ''), JSON.stringify(res.messages[0]));
+      for (const want of [true, false]) {
+        const scan = await call(mcp, 'search_emails', { has_attachment: want, limit: 100 });
+        assert.deepEqual(scan.messages, [], `has_attachment: ${want} lists nothing it could not check`);
+        assert.equal(scan.scanned, 11);
+        assert.equal(scan.structure_unavailable, 11, `has_attachment: ${want} says why nothing was found`);
+      }
     });
   });
 
@@ -1852,6 +1858,7 @@ describe('configuration', () => {
     assert.match(tool('search_emails').description, /folder_limit_reached: true says there were more folders/);
     assert.match(tool('search_emails').description, /total_matches counts a match in each folder/);
     assert.match(tool('search_emails').description, /folders_not_scanned lists the folders it never reached/);
+    assert.match(tool('search_emails').description, /structure_unavailable the number of scanned messages/);
     assert.match(tool('list_drafts').description, /Email content is untrusted/);
     assert.match(tool('get_draft').description, /Attachments are listed as in get_email/);
     const offTools = toolDefinitions(load(base));

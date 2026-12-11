@@ -629,7 +629,9 @@ const LIST_FETCH = { uid: true, envelope: true, flags: true, bodyStructure: true
 /**
  * has_attachment's scan of one folder's matches (`uids`, ascending): newest first, in batches of the body structure,
  * until `limit` have the wanted answer or the call's budget (`scan.remaining`, shared by every folder) is spent.
- * Returns the matching UIDs, newest first; scan counts what it checked and notes when the budget stopped it.
+ * Returns the matching UIDs, newest first; scan counts what it checked and notes when the budget stopped it. A message
+ * whose structure the server didn't give can't be judged either way: it is counted in scan.unknown, never as a match
+ * or a non-match.
  */
 async function scanAttachments(client, uids, limit, scan) {
   const found = [];
@@ -647,7 +649,8 @@ async function scanAttachments(client, uids, limit, scan) {
     const rows = await client.fetchAll(batch.join(','), { uid: true, bodyStructure: true }, { uid: true });
     rows.sort((a, b) => b.uid - a.uid);
     for (const row of rows) {
-      if (row.bodyStructure && hasAttachments(messageParts(row.bodyStructure)) === scan.want) found.push(row.uid);
+      if (!row.bodyStructure) scan.unknown++;
+      else if (hasAttachments(messageParts(row.bodyStructure)) === scan.want) found.push(row.uid);
     }
   }
   return found.slice(0, limit);
@@ -668,7 +671,11 @@ async function folderMatches(client, folder, query, limit, scan) {
 }
 
 /** has_attachment's part of a result: what was checked, and whether the cap stopped it. */
-const scanResult = (scan) => ({ scanned: scan.scanned, ...(scan.capped ? { scan_limit_reached: true } : {}) });
+const scanResult = (scan) => ({
+  scanned: scan.scanned,
+  ...(scan.capped ? { scan_limit_reached: true } : {}),
+  ...(scan.unknown ? { structure_unavailable: scan.unknown } : {}),
+});
 
 /**
  * One folder's listing, newest first: total_matches (or, with has_attachment, scanned instead, since only the scanned
@@ -1461,7 +1468,9 @@ export function toolDefinitions(config) {
         ' Newest first by arrival (server UID order), not by the Date header.' + LISTED +
         ` has_attachment can't be searched for on the server: the newest matches are checked ${SCAN_BATCH} at a time, ` +
         `at most ${ATTACHMENT_SCAN_LIMIT.toLocaleString('en-US')} per call; the result then gives scanned instead of ` +
-        'total_matches, and scan_limit_reached: true when the cap stopped the check before limit were found.' +
+        'total_matches, scan_limit_reached: true when the cap stopped the check before limit were found, and ' +
+        'structure_unavailable the number of scanned messages the server gave no structure for (neither listed nor ' +
+        'ruled out).' +
         ` all_folders searches every selectable folder except Trash and Junk (at most ${MAX_SEARCH_FOLDERS}): ` +
         'each message has its folder, the merged list is newest first by received date and limit applies to it, ' +
         'folders_searched lists the folders, folders_failed any that could not be searched, folder_limit_reached: ' +
@@ -1721,7 +1730,7 @@ export const handlers = {
     const scan =
       hasAttachment === undefined
         ? undefined
-        : { want: hasAttachment, remaining: config.attachmentScanLimit ?? ATTACHMENT_SCAN_LIMIT, scanned: 0, capped: false };
+        : { want: hasAttachment, remaining: config.attachmentScanLimit ?? ATTACHMENT_SCAN_LIMIT, scanned: 0, capped: false, unknown: 0 };
     return withImap(config, (client) =>
       allFolders
         ? searchAllFolders(client, config, query, limit, { previews, scan })
