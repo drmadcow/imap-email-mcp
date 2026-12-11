@@ -484,7 +484,10 @@ function extractMessageIds(value) {
   return s.match(/<[^<>\s]+>/g) || [];
 }
 
-/** The most characters of the original's text a reply quotes. */
+/** A Date header value as nodemailer writes one. */
+const dateValue = (date) => date.toUTCString().replace(/GMT/, '+0000');
+
+/** The most characters (Unicode code points) of the original's text a reply quotes. */
 const MAX_QUOTE_CHARS = 50000;
 
 /** Structured addresses from an envelope list: a display name is untrusted text and is never re-parsed as an address. */
@@ -540,7 +543,7 @@ export function ownAddresses(config) {
  * moves to To. Computed recipients stay address objects.
  */
 function replyRecipients(config, reply, { replyAll, to, cc }) {
-  const taken = ownAddresses(config);
+  const taken = new Set(ownAddresses(config));
   const take = (list) =>
     list.filter((a) => {
       const key = a.address.toLowerCase();
@@ -556,14 +559,24 @@ function replyRecipients(config, reply, { replyAll, to, cc }) {
   const ccList = cc === undefined ? (replyAll ? take(reply.cc) : []) : cc;
   if (Array.isArray(toList) && !toList.length) {
     if (!Array.isArray(ccList) || !ccList.length) {
+      const fields = replyAll ? 'Reply-To/From, To and Cc' : 'Reply-To/From';
+      const offered = [...reply.replyTo, ...(replyAll ? [...reply.to, ...reply.cc] : [])];
       throw new InputError(
-        `No one to reply to: every address in the original's ${replyAll ? 'Reply-To/From, To and Cc' : 'Reply-To/From'} ` +
-          'is your own (EMAIL_FROM, SMTP_USER or IMAP_USER). Give to.'
+        offered.length
+          ? `No one to reply to: every address in the original's ${fields} is your own (EMAIL_FROM, SMTP_USER or IMAP_USER). Give to.`
+          : `No one to reply to: the original has no address in its ${fields}. Give to.`
       );
     }
     return { to: ccList.slice(0, 1), cc: ccList.length > 1 ? ccList.slice(1) : undefined };
   }
   return { to: toList, cc: Array.isArray(ccList) && !ccList.length ? undefined : ccList };
+}
+
+/** Where the first `max` code points of `text` end (a surrogate pair is one, never split), or -1 if it has no more. */
+function codePointCut(text, max) {
+  let i = 0;
+  for (let n = 0; n < max && i < text.length; n++) i += text.codePointAt(i) > 0xffff ? 2 : 1;
+  return i < text.length ? i : -1;
 }
 
 const escapeHtml = (s) =>
@@ -576,12 +589,9 @@ const escapeHtml = (s) =>
 function quoteOriginal(reply) {
   let text = (reply.text || '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
   if (!text) return null;
-  const truncated = text.length > MAX_QUOTE_CHARS;
-  if (truncated) {
-    // Don't cut a surrogate pair in half.
-    const end = /[\uD800-\uDBFF]/.test(text[MAX_QUOTE_CHARS - 1]) ? MAX_QUOTE_CHARS - 1 : MAX_QUOTE_CHARS;
-    text = text.slice(0, end);
-  }
+  const end = codePointCut(text, MAX_QUOTE_CHARS);
+  const truncated = end !== -1;
+  if (truncated) text = text.slice(0, end);
   const who = oneLine(reply.from?.name) || reply.from?.address || 'the sender';
   const attribution = reply.date ? `On ${dateValue(reply.date)}, ${who} wrote:` : `${who} wrote:`;
   const lines = text.split('\n');
@@ -608,14 +618,25 @@ function replyOptions(args) {
   return { replyAll: out.reply_all === true, quote: out.quote_original !== false };
 }
 
+/**
+ * The reply's body with the quote below it: text after a blank line; HTML (only when the reply has HTML) after the
+ * reply's own, the attribution as its own <p> block.
+ */
+function withQuote({ text, html }, quoted) {
+  if (!quoted) return { text, html };
+  return {
+    text: `${text ? `${String(text).replace(/(\r?\n)+$/, '')}\n\n` : ''}${quoted.text}`,
+    html: html !== undefined && html !== '' ? `${html}${quoted.html}` : html,
+  };
+}
+
 function reSubject(subject) {
   const s = (subject || '').trim();
   return /^re:/i.test(s) ? s : `Re: ${s}`;
 }
 
 /** Build the nodemailer message object from tool args (plus optional reply context). */
-function mailFromArgs(config, args, reply) {
-  const { replyAll } = replyOptions(args);
+function mailFromArgs(config, args, reply, { replyAll }) {
   let to = oneLine(optionalString(args, 'to'));
   let cc = oneLine(optionalString(args, 'cc'));
   if (reply) ({ to, cc } = replyRecipients(config, reply, { replyAll, to, cc }));
@@ -625,13 +646,10 @@ function mailFromArgs(config, args, reply) {
   let subject = oneLine(optionalString(args, 'subject'));
   if (reply) subject = reSubject(subject ?? reply.subject);
   if (subject === undefined) throw new InputError('subject is required');
-  let text = optionalString(args, 'body') ?? '';
-  let html = optionalString(args, 'html');
-  const quoted = reply && reply.text !== undefined ? quoteOriginal(reply) : null;
-  if (quoted) {
-    text = `${text ? `${String(text).replace(/(\r?\n)+$/, '')}\n\n` : ''}${quoted.text}`;
-    if (html !== undefined && html !== '') html = `${html}${quoted.html}`;
-  }
+  const { text, html } = withQuote(
+    { text: optionalString(args, 'body') ?? '', html: optionalString(args, 'html') },
+    reply && reply.text !== undefined ? quoteOriginal(reply) : null
+  );
   return {
     from: config.from,
     to,
@@ -672,9 +690,6 @@ function smtpTransport(config) {
     tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
   });
 }
-
-/** A Date header value as nodemailer writes one. */
-const dateValue = (date) => date.toUTCString().replace(/GMT/, '+0000');
 
 /**
  * A stored message's header block (through the last header's line break) as latin1 text, and the rest (the blank
@@ -807,7 +822,7 @@ const replyProps = {
     type: 'boolean',
     description:
       "Only with reply_to_uid: quote the original's plain text below the body (\"On <date>, <sender> wrote:\", each " +
-      `line prefixed "> ", at most ${MAX_QUOTE_CHARS.toLocaleString('en-US')} characters); with html, also as an escaped blockquote. Default true.`,
+      `line prefixed "> ", at most ${MAX_QUOTE_CHARS.toLocaleString('en-US')} characters); with html, also as escaped HTML (the attribution in a <p>, the text in a <blockquote>). Default true.`,
   },
 };
 
@@ -1017,14 +1032,16 @@ function fail(message) {
   return { content: [{ type: 'text', text: `Error: ${message}` }], isError: true };
 }
 
+/** The message from tool args; a reply (reply_to_uid) reads its original through `client`. */
 async function draftFromArgs(client, config, args) {
+  const options = replyOptions(args);
   let reply;
   if (args.reply_to_uid !== undefined) {
     const uid = parseUid(args.reply_to_uid, 'reply_to_uid');
-    const { quote } = replyOptions(args);
-    reply = await replyContext(client, parseFolder(args.reply_to_folder, 'INBOX', 'reply_to_folder'), uid, { quote });
+    const folder = parseFolder(args.reply_to_folder, 'INBOX', 'reply_to_folder');
+    reply = await replyContext(client, folder, uid, { quote: options.quote });
   }
-  return mailFromArgs(config, args, reply);
+  return mailFromArgs(config, args, reply, options);
 }
 
 export const handlers = {
@@ -1265,7 +1282,7 @@ export const handlers = {
     if (args.reply_to_uid !== undefined) {
       mail = await withImap(config, (client) => draftFromArgs(client, config, args));
     } else {
-      mail = mailFromArgs(config, args, undefined);
+      mail = mailFromArgs(config, args, undefined, replyOptions(args));
     }
 
     const transporter = smtpTransport(config);

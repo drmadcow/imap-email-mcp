@@ -37,6 +37,8 @@ function inbox() {
 
 // Messages that real mailboxes contain and the INBOX fixture doesn't.
 const BIG_BODY = 'z'.repeat(120000);
+// One more code point than a reply quotes, each outside the BMP (two UTF-16 code units): base64, so the raw is ASCII.
+const ASTRAL_BODY = Buffer.from('\u{1F600}'.repeat(50001)).toString('base64').replace(/.{76}/g, '$&\r\n');
 function oddFolder() {
   return {
     messages: [
@@ -90,6 +92,12 @@ function oddFolder() {
           'To: "X, Y <evil@attacker.example>" <to@original.example>, Me <me@example.com>\r\n' +
           'Cc: "Z <evil2@attacker.example>, W" <cc@original.example>\r\n' +
           'Subject: tricky all\r\nMessage-ID: <trickyall@example.com>\r\n\r\nhello\r\n',
+      },
+      // UID 10: a long original outside the BMP, for the quote's cap in code points
+      {
+        raw:
+          'From: astral@example.com\r\nSubject: astral original\r\nMessage-ID: <astral@example.com>\r\nMIME-Version: 1.0\r\n' +
+          `Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${ASTRAL_BODY}\r\n`,
       },
     ],
   };
@@ -528,6 +536,14 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.equal(quotedLines.at(-1), '> [quoted text truncated]');
         assert.equal(quotedLines.slice(0, -1).map((l) => l.slice(2)).join('\n').length, 50000, 'the original is cut at 50,000 characters');
 
+        await reply(10, { subject: 'astral', body: 'ok' });
+        const astral = (await saved('astral')).parsed.text.replace(/\n$/, '').split('\n');
+        assert.deepEqual(astral.slice(3), [`> ${'\u{1F600}'.repeat(50000)}`, '> [quoted text truncated]'], 'the cap counts code points and splits none');
+
+        assert.match((await reply(3, { subject: 'no sender' })).error, /No one to reply to: the original has no address in its Reply-To\/From\. Give to\./);
+        await reply(3, { subject: 'no sender', to: 'x@example.com', body: 'ok' });
+        assert.equal((await saved('no sender')).parsed.text.split('\n')[2], 'the sender wrote:', 'an original without From');
+
         await reply(4, { subject: 'unquoted', body: 'Just this', quote_original: false });
         assert.equal((await saved('unquoted')).parsed.text.trim(), 'Just this');
 
@@ -571,7 +587,12 @@ for (const layout of Object.keys(LAYOUTS)) {
             wire.envelope.rcptTo.map((r) => r.address.toLowerCase()).sort(),
             ['alice@example.com', 'bob@example.com', 'carol@example.com', 'sam.reply@example.com']
           );
-          assert.match((await simpleParser(wire.raw)).text, /^Sent\n\nOn Tue, 02 Jun 2026 09:30:00 \+0000, Sam wrote:\n> Line one$/m);
+          const quote = /^Sent\n\nOn Tue, 02 Jun 2026 09:30:00 \+0000, Sam wrote:\n> Line one$/m;
+          assert.match((await simpleParser(wire.raw)).text, quote);
+          assert.equal(res.sent_copy, `saved to "${L.sent}"`);
+          const copy = (await inspect(port, L.sent)).find((m) => m.parsed.messageId === res.message_id);
+          assert.ok(copy, 'a Sent copy with the same Message-ID');
+          assert.match(copy.parsed.text, quote, 'the Sent copy carries the quote');
         } finally {
           await sender.close();
           await new Promise((resolve) => smtp.server.close(resolve));
@@ -934,6 +955,34 @@ describe('a server that refuses SEARCH', () => {
     assert.match((await call(mcp, 'delete_email', { uid: 1 })).error, /refused to search/);
     await mcp.close();
     await new Promise((resolve) => server.close(resolve));
+  });
+});
+
+describe('a reply reads the original\'s content only to quote it', () => {
+  it('fetches BODY[] with the quote and not without it', async () => {
+    const fetches = [];
+    const countFetches = (server) => {
+      const original = server.getCommandHandler('UID FETCH');
+      server.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
+        fetches.push(String(data));
+        return original(connection, parsed, data, callback);
+      });
+    };
+    const server = await startImap('gmail', [countFetches]);
+    const mcp = await connectMcp(envFor(server.address().port));
+    try {
+      const content = () => fetches.filter((d) => /BODY(\.PEEK)?\[\]/i.test(d)).length;
+      const unquoted = await call(mcp, 'create_draft', { reply_to_uid: 4, reply_to_folder: 'Odd', quote_original: false });
+      assert.ok(!unquoted.error, unquoted.error);
+      assert.ok(fetches.length > 0, 'the envelope was fetched');
+      assert.equal(content(), 0, 'no content fetch without the quote');
+      const quoted = await call(mcp, 'create_draft', { reply_to_uid: 4, reply_to_folder: 'Odd' });
+      assert.ok(!quoted.error, quoted.error);
+      assert.equal(content(), 1, 'one content fetch for the quote');
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });
 

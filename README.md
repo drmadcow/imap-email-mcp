@@ -164,7 +164,7 @@ Add to your config file:
 
 Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
 
-**Replies.** With `reply_to_uid`, To is the original's Reply-To (or From); `reply_all: true` adds its To, and Cc gets its Cc. Your own addresses (the address in `EMAIL_FROM`, `SMTP_USER` and `IMAP_USER`) are left out and each address appears once; if only Cc is left, its first address moves to To. An explicit `to` or `cc` replaces that computed field. Recipients come from the original's address headers, never from its text or display names. The original's plain text is quoted below your body (`On <date>, <sender> wrote:`, each line prefixed `> `, at most 50,000 characters); with `html`, the same text is added as an escaped `<blockquote>`. The original's HTML is never copied, so its remote images and scripts stay out of your mail.
+**Replies.** With `reply_to_uid`, To is the original's Reply-To (or From); `reply_all: true` adds its To, and Cc gets its Cc. Your own addresses (the address in `EMAIL_FROM`, `SMTP_USER` and `IMAP_USER`) are left out and each address appears once; if only Cc is left, its first address moves to To. An explicit `to` or `cc` replaces that computed field. Recipients come from the original's address headers, never from its text or display names. The original's plain text is quoted below your body (`On <date>, <sender> wrote:`, each line prefixed `> `, at most 50,000 characters, counted as Unicode code points); with `html`, the same text is added as escaped HTML (the attribution in a `<p>`, the text in a `<blockquote>`). The original's HTML is never copied, so its remote images and scripts stay out of your mail.
 
 ## Usage Examples
 

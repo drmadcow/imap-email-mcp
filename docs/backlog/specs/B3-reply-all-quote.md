@@ -26,7 +26,9 @@ Replies built from `reply_to_uid` behave like a mail client's: optional reply-al
 - Choices the spec leaves open: `reply_all`/`quote_original` given without `reply_to_uid`, or not a boolean, is an
   error; the HTML quote has the attribution line as an escaped `<p>` before the `<blockquote>`; trailing newlines of
   the body and of the original are trimmed before the quote; an original with no text gets no quote; the 50,000-
-  character cut never splits a surrogate pair; `create_draft`'s result now has `cc` too.
+  character cap counts Unicode code points, so it never splits a surrogate pair; `create_draft`'s result now has `cc` too.
+- The original's source is fetched only when quoting, with no bound beyond `get_email`'s own (`readMessage` fetches
+  the whole source too); a bound for both is left to the leftover-nits sweep (review F8).
 
 ## Parameters (on `create_draft` and `send_email`, used only with `reply_to_uid`)
 
@@ -69,3 +71,19 @@ Replies built from `reply_to_uid` behave like a mail client's: optional reply-al
 README tools table and an example ("reply all to the last email from Sam, quoting it, as a draft").
 
 ## Review
+
+### B3 review (PR #4), step 2
+
+| Finding | Outcome |
+|---|---|
+| F1 `send_email`'s Sent copy carrying the quote has no test | Fixed: the send_email reply_all test asserts `sent_copy` and finds the copy in Sent by Message-ID, quote included (both layouts) |
+| F2 three step-0 decisions untested: surrogate-safe cut, no content fetch without the quote, the "the sender" fallback | Fixed: UID 10 fixture (50,001 astral code points) pins the cut; a new describe counts `UID FETCH` commands asking for `BODY[]` (0 with `quote_original: false`, 1 with the quote); a reply to UID 3 (no From) with `to` pins "the sender wrote:" |
+| F3 `MAX_QUOTE_CHARS` counted UTF-16 code units, not characters | Fixed: `codePointCut` counts code points (and so never splits a pair); README says "counted as Unicode code points" |
+| F4 quote composed inline in `mailFromArgs`; HTML has no separator | Composition moved to `withQuote` (B4's insertion point). The separator: by design, the attribution is its own `<p>` block, so the HTML quote already starts on its own paragraph |
+| F5 "No one to reply to" blames your own addresses when the original has none | Fixed: an original with no address in the fields says so ("the original has no address in its Reply-To/From. Give to."); tested with UID 3 |
+| F6 `replyOptions` parsed twice per call | Fixed: parsed once in `draftFromArgs` (or once in `send_email`'s non-reply path) and passed to `mailFromArgs` |
+| F7 `replyRecipients` mutated the Set `ownAddresses` returned | Fixed: `new Set(ownAddresses(config))` |
+| F8 quoting fetches the whole source, unbounded | By design for B3: the same fetch as `get_email`'s `readMessage`; the step-0 findings now name it, and bounding both is for the leftover-nits sweep |
+| Docs: README doesn't say the HTML attribution is a `<p>` | Fixed: README and the `quote_original` description say "the attribution in a <p>, the text in a <blockquote>" |
+| `dateValue` declared below its first use | Fixed: moved above the reply helpers |
+| Plain reply to your own message now errors (2.0 addressed it to you) | by design (owner, 2026-12-11) |
