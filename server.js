@@ -363,18 +363,31 @@ function publicMessage(m) {
  */
 async function removeOne(client, uid) {
   if (hasCap(client, 'UIDPLUS')) {
-    const ok = await client.messageDelete(String(uid), { uid: true });
-    if (!ok) throw new Error(`Server refused to delete UID ${uid}`);
-    return 'removed';
+    // messageDelete flags \Deleted, then UID EXPUNGE of this one UID
+    if (await client.messageDelete(String(uid), { uid: true })) return 'removed';
+    // Refused part-way: report what is left rather than throw, so no caller (after a copy, say) invites a retry
+    return originalState(client, uid);
   }
   const ok = await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true });
   return ok ? 'flagged-deleted' : 'not-flagged';
 }
 
+/** Where a refused delete or move left the message: gone, flagged \Deleted, or as it was. */
+async function originalState(client, uid) {
+  try {
+    const msg = await client.fetchOne(String(uid), { uid: true, flags: true }, { uid: true });
+    if (!msg) return 'removed';
+    return msg.flags?.has('\\Deleted') ? 'flagged-deleted' : 'not-flagged';
+  } catch {
+    // Unknown: 'not-flagged' is the state whose advice (do not retry) is safe either way
+    return 'not-flagged';
+  }
+}
+
 /** move_email's and delete_email's source_message for each state moveOne returns. */
 const SOURCE_MESSAGES = {
   removed: 'removed',
-  'flagged-deleted': 'flagged \\Deleted in the source folder (the server lacks MOVE and UIDPLUS; your mail client will purge it)',
+  'flagged-deleted': 'flagged \\Deleted in the source folder, not removed (your mail client will purge it)',
   'not-flagged': 'still in the source folder: copied, but the server refused to flag the original as deleted (do not retry)',
 };
 
@@ -382,26 +395,28 @@ const SOURCE_MESSAGES = {
 const partialHint = (what) => ` If the result has partial: true, ${what}: do not retry; tell the user.`;
 
 /**
- * Move one message. With MOVE (or COPY + UID EXPUNGE under UIDPLUS) the source copy is gone.
- * Without either, the message is copied and the source only flagged \Deleted: a plain EXPUNGE
- * would also purge every other \Deleted message in the folder.
- * UID COPY and UID STORE are core IMAP4rev1: RFC 3501 §6.4.8, "UID Command", takes COPY, FETCH,
- * STORE or SEARCH as its argument. UIDPLUS (RFC 4315) adds only UID EXPUNGE and the APPENDUID/COPYUID
- * response codes, so this fallback needs no extension. hasCap counts IMAP4rev2's folded MOVE and UIDPLUS, so only
- * IMAP4rev1 servers without either extension get here.
+ * Move one message: MOVE where the session has it, else COPY and then removeOne (UID EXPUNGE under UIDPLUS,
+ * otherwise only the \Deleted flag: a plain EXPUNGE would also purge every other \Deleted message in the folder).
+ * A refused MOVE falls through to the copy: RFC 6851 §3.3 says each message SHOULD be moved or unaffected even
+ * after a NO, and the original is checked first, so a move that did happen isn't copied again.
+ * UID COPY and UID STORE are core IMAP4rev1: RFC 3501 §6.4.8, "UID Command", prefixes COPY, FETCH, STORE
+ * or SEARCH. UIDPLUS (RFC 4315) adds only UID EXPUNGE and the APPENDUID/COPYUID response codes. hasCap counts
+ * IMAP4rev2's folded MOVE and UIDPLUS, so the flag-only path is for sessions with neither, listed or folded.
  * Returns the new UID (null without COPYUID) and the original's state, as removeOne names it.
  */
 async function moveOne(client, uid, target) {
-  if (hasCap(client, 'MOVE') || hasCap(client, 'UIDPLUS')) {
+  const triedMove = hasCap(client, 'MOVE');
+  if (triedMove) {
     const res = await client.messageMove(String(uid), target, { uid: true });
-    if (!res) throw new Error(`Server refused to move UID ${uid} to "${target}"`);
-    return { newUid: res.uidMap?.get?.(uid) || null, original: 'removed' };
+    if (res) return { newUid: res.uidMap?.get?.(uid) || null, original: 'removed' };
+    if ((await originalState(client, uid)) === 'removed') return { newUid: null, original: 'removed' };
   }
   const res = await client.messageCopy(String(uid), target, { uid: true });
-  if (!res) throw new Error(`Server refused to copy UID ${uid} to "${target}"; nothing changed`);
-  // The copy exists now. A refused flag is reported, not thrown, so a retry can't duplicate the message.
-  const flagged = await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true });
-  return { newUid: res.uidMap?.get?.(uid) || null, original: flagged ? 'flagged-deleted' : 'not-flagged' };
+  if (!res) {
+    throw new Error(`Server refused to ${triedMove ? 'move or copy' : 'copy'} UID ${uid} to "${target}"; nothing changed`);
+  }
+  // The copy exists now: removeOne reports a refusal instead of throwing, so a retry can't duplicate the message.
+  return { newUid: res.uidMap?.get?.(uid) || null, original: await removeOne(client, uid) };
 }
 
 /** STORE and MOVE on a missing UID succeed silently, so every mutating tool checks first. */
@@ -664,14 +679,13 @@ export function toolDefinitions(config) {
       name: 'delete_email',
       description:
         (config.allowPermanentDelete
-          ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone).'
+          ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone); there, ' +
+            'deleted: false means nothing was removed, and partial: true adds that it is flagged \\Deleted for the ' +
+            "user's mail client to purge: do not retry."
           : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.') +
         ' On a server without MOVE and UIDPLUS, deleted: true means the original is flagged \\Deleted, and the user\'s mail ' +
         'client purges it later (source_message says so).' +
-        partialHint(
-          'deleted is false: the email was copied to Trash but is still in its folder' +
-            (config.allowPermanentDelete ? ' (with permanent=true: flagged \\Deleted but not removed)' : '')
-        ),
+        partialHint('deleted is false: the email was copied to Trash but is still in its folder'),
       inputSchema: {
         type: 'object',
         properties: {
@@ -838,7 +852,7 @@ export const handlers = {
         old_uid: uid,
         old_draft: {
           removed: 'removed',
-          'flagged-deleted': 'flagged \\Deleted (server lacks UIDPLUS; your mail client will purge it)',
+          'flagged-deleted': 'flagged \\Deleted, not removed (your mail client will purge it)',
           'not-flagged': 'still in Drafts: the new version was saved, but the server refused to flag the old one (do not retry)',
         }[removed],
       };

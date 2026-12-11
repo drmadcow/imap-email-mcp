@@ -189,8 +189,8 @@ Once configured, use natural language:
 - The server uses the folder's SPECIAL-USE flag, then common names (`Drafts`, `Sent Items`, `Deleted Items`...)
 - Run `list_folders` and set `IMAP_DRAFTS_FOLDER`, `IMAP_SENT_FOLDER` or `IMAP_TRASH_FOLDER` to the right path
 
-**"flagged \Deleted in the source folder" / "lacks UIDPLUS"**
-- Your server has neither MOVE nor UIDPLUS, so it can only remove a message by purging every message marked deleted in the folder, which could remove mail another client marked. Moves and deletes therefore copy the message and only flag the original as deleted; your mail client purges it later. For `move_email` and `delete_email` the result still says `moved: true`/`deleted: true`, with this message in `source_message`; `update_draft` says it in `old_draft`. Permanent deletion is refused on these servers.
+**"flagged \Deleted in the source folder, not removed" / "flagged \Deleted, not removed" / "lacks UIDPLUS"**
+- Your server has neither MOVE nor UIDPLUS (IMAP4rev2 servers have both built in), or it refused to expunge the one message, so it can only remove a message by purging every message marked deleted in the folder, which could remove mail another client marked. Moves and deletes therefore copy the message and only flag the original as deleted; your mail client purges it later. For `move_email` and `delete_email` the result still says `moved: true`/`deleted: true`, with this message in `source_message`; `update_draft` says it in `old_draft`. Permanent deletion is refused on these servers.
 
 **"still in the source folder ... (do not retry)"** / **"still in Drafts ... (do not retry)"** (the result has `partial: true`)
 - The message was copied (or the new draft saved), but the server refused to flag the original as deleted, so it is now in both places. Don't retry, which would make another copy: delete the original in your mail client.
@@ -199,8 +199,8 @@ Once configured, use natural language:
 **"flagged \Deleted but not removed ... (do not retry)"** / **"unchanged: the server refused to flag it as deleted"** (`delete_email` with `permanent: true`)
 - The permanent removal didn't happen. With the first message the result has `partial: true` and the email is flagged deleted; your mail client purges it. With the second nothing changed. Either way `deleted` is false.
 
-**"Server refused to copy UID ... ; nothing changed"**
-- The server refused the copy a move or delete starts with. Nothing was changed; check that the target folder exists (`list_folders`) and that your account may write to it.
+**"Server refused to copy UID ... ; nothing changed"** / **"Server refused to move or copy UID ... ; nothing changed"**
+- The server refused the move, and then the copy a move or delete falls back to. Nothing was changed; check that the target folder exists (`list_folders`) and that your account may write to it.
 
 **Invalid setting at startup** (`... must be a positive whole number`)
 - A numeric setting (port, timeout, `MAX_BODY_CHARS`) has a value that isn't a positive whole number, or `MAX_BODY_CHARS` is outside 100 to 100,000. Fix or remove it.

@@ -532,9 +532,9 @@ describe('configuration', () => {
     for (const name of ['move_email', 'delete_email']) {
       assert.match(tool(name).description, /without MOVE and UIDPLUS.*flagged \\Deleted/, `${name}: what true means there`);
     }
-    assert.match(tool('delete_email').description, /partial: true.*permanent=true: flagged \\Deleted but not removed/);
+    assert.match(tool('delete_email').description, /With permanent=true.*deleted: false means nothing was removed.*partial: true/);
     const offTools = toolDefinitions(load(base));
-    assert.doesNotMatch(offTools.find((t) => t.name === 'delete_email').description, /permanent=true:/);
+    assert.doesNotMatch(offTools.find((t) => t.name === 'delete_email').description, /With permanent=true/);
   });
 
   it('counts MOVE and UIDPLUS as present on an IMAP4rev2-only server (RFC 9051 Appendix E)', async () => {
@@ -621,5 +621,68 @@ describe('a server that refuses to copy', () => {
     }
     await mcp.close();
     await new Promise((resolve) => server.close(resolve));
+  });
+});
+
+describe('servers that refuse part of a move', () => {
+  const refuse = (command, when = () => true) => (server) => {
+    const original = server.getCommandHandler(command);
+    server.setCommandHandler(command, (connection, parsed, data, callback) => {
+      if (when(data)) {
+        connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'No' }] }, command, parsed, data);
+        return callback();
+      }
+      return original(connection, parsed, data, callback);
+    });
+  };
+  const withServer = async (layout, plugins, run) => {
+    const server = await startImap(layout, plugins);
+    const port = server.address().port;
+    const mcp = await connectMcp(envFor(port));
+    try {
+      await run(mcp, port);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+
+  it('a refused MOVE falls back to copy and UID EXPUNGE', async () => {
+    await withServer('gmail', [refuse('UID MOVE')], async (mcp, port) => {
+      const moved = await call(mcp, 'move_email', { uid: 9, target_folder: 'Archive' });
+      assert.ok(!moved.error, moved.error);
+      assert.equal(moved.moved, true);
+      assert.equal(moved.source_message, 'removed');
+      assert.ok(!(await inspect(port, 'INBOX')).some((m) => m.uid === 9), 'gone from INBOX');
+      assert.equal((await inspect(port, 'Archive')).filter((m) => m.parsed.subject === 'Message 9').length, 1, 'one copy');
+      const inbox = await inspect(port, 'INBOX');
+      assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
+    });
+  });
+
+  it('a refused MOVE and COPY change nothing', async () => {
+    await withServer('gmail', [refuse('UID MOVE'), refuse('UID COPY')], async (mcp, port) => {
+      const moved = await call(mcp, 'move_email', { uid: 9, target_folder: 'Archive' });
+      assert.match(moved.error, /Server refused to move or copy UID 9 to "Archive"; nothing changed/);
+      assert.ok((await inspect(port, 'INBOX')).some((m) => m.uid === 9 && !m.flags.includes('\\Deleted')));
+      assert.ok(!(await inspect(port, 'Archive')).some((m) => m.parsed.subject === 'Message 9'));
+    });
+  });
+
+  it('with UIDPLUS but a refused UID EXPUNGE, the original is reported flagged, not thrown', async () => {
+    await withServer('plain', ['UIDPLUS', refuse('UID EXPUNGE')], async (mcp, port) => {
+      const moved = await call(mcp, 'move_email', { uid: 9, target_folder: LAYOUTS.plain.archive });
+      assert.ok(!moved.error, moved.error);
+      assert.equal(moved.moved, true);
+      assert.match(moved.source_message, /flagged \\Deleted in the source folder, not removed/);
+      assert.ok((await inspect(port, 'INBOX')).find((m) => m.uid === 9).flags.includes('\\Deleted'));
+      assert.equal((await inspect(port, LAYOUTS.plain.archive)).filter((m) => m.parsed.subject === 'Message 9').length, 1);
+      await call(mcp, 'create_draft', { to: 'a@example.com', subject: 'keep me', body: 'one' });
+      const draft = (await call(mcp, 'list_drafts')).messages.find((m) => m.subject === 'keep me');
+      const updated = await call(mcp, 'update_draft', { uid: draft.uid, body: 'two' });
+      assert.ok(!updated.error, updated.error);
+      assert.equal(updated.updated, true);
+      assert.match(updated.old_draft, /flagged \\Deleted, not removed/);
+    });
   });
 });
