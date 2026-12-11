@@ -19,6 +19,8 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { ImapFlow } from 'imapflow';
+// imapflow's own check (package export ./lib/*.js), so our gates agree with the library's choice of MOVE/UID EXPUNGE
+import { hasCapability } from 'imapflow/lib/tools.js';
 import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer';
@@ -234,8 +236,13 @@ async function requireSpecialFolder(client, config, kind) {
   return path;
 }
 
-function hasCap(client, name) {
-  return client.capabilities?.has(name);
+/**
+ * A capability, counting the extensions RFC 9051 Appendix E folds into IMAP4rev2 (MOVE and UIDPLUS among them):
+ * a rev2-only server needn't list them. This is the check imapflow's own messageMove and messageDelete use.
+ */
+export function hasCap(client, name) {
+  if (!client.capabilities) return false;
+  return hasCapability(client, name);
 }
 
 function formatAddresses(list) {
@@ -380,7 +387,8 @@ const partialHint = (what) => ` If the result has partial: true, ${what}: do not
  * would also purge every other \Deleted message in the folder.
  * UID COPY and UID STORE are core IMAP4rev1: RFC 3501 §6.4.8, "UID Command", takes COPY, FETCH,
  * STORE or SEARCH as its argument. UIDPLUS (RFC 4315) adds only UID EXPUNGE and the APPENDUID/COPYUID
- * response codes, so this fallback needs no extension (and IMAP4rev2 servers have MOVE anyway).
+ * response codes, so this fallback needs no extension. hasCap counts IMAP4rev2's folded MOVE and UIDPLUS, so only
+ * IMAP4rev1 servers without either extension get here.
  * Returns the new UID (null without COPYUID) and the original's state, as removeOne names it.
  */
 async function moveOne(client, uid, target) {
@@ -660,7 +668,10 @@ export function toolDefinitions(config) {
           : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.') +
         ' On a server without MOVE and UIDPLUS, deleted: true means the original is flagged \\Deleted, and the user\'s mail ' +
         'client purges it later (source_message says so).' +
-        partialHint('deleted is false: the email was copied to Trash but is still in its folder'),
+        partialHint(
+          'deleted is false: the email was copied to Trash but is still in its folder' +
+            (config.allowPermanentDelete ? ' (with permanent=true: flagged \\Deleted but not removed)' : '')
+        ),
       inputSchema: {
         type: 'object',
         properties: {
@@ -905,7 +916,7 @@ export const handlers = {
             permanent: true,
             uid,
             folder,
-            message:
+            source_message:
               removed === 'flagged-deleted'
                 ? 'flagged \\Deleted but not removed: your mail client will purge it (do not retry)'
                 : 'unchanged: the server refused to flag it as deleted',

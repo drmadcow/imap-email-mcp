@@ -190,11 +190,14 @@ Once configured, use natural language:
 - Run `list_folders` and set `IMAP_DRAFTS_FOLDER`, `IMAP_SENT_FOLDER` or `IMAP_TRASH_FOLDER` to the right path
 
 **"flagged \Deleted in the source folder" / "lacks UIDPLUS"**
-- Your server has neither MOVE nor UIDPLUS, so it can only remove a message by purging every message marked deleted in the folder, which could remove mail another client marked. Moves and deletes therefore copy the message and only flag the original as deleted; your mail client purges it later. The result still says `moved: true`/`deleted: true`, with this message in `source_message`. Permanent deletion is refused on these servers.
+- Your server has neither MOVE nor UIDPLUS, so it can only remove a message by purging every message marked deleted in the folder, which could remove mail another client marked. Moves and deletes therefore copy the message and only flag the original as deleted; your mail client purges it later. For `move_email` and `delete_email` the result still says `moved: true`/`deleted: true`, with this message in `source_message`; `update_draft` says it in `old_draft`. Permanent deletion is refused on these servers.
 
 **"still in the source folder ... (do not retry)"** / **"still in Drafts ... (do not retry)"** (the result has `partial: true`)
 - The message was copied (or the new draft saved), but the server refused to flag the original as deleted, so it is now in both places. Don't retry, which would make another copy: delete the original in your mail client.
 - For `move_email` and `delete_email`, `moved`/`deleted` are false. For `update_draft`, `updated` stays true (the new version was saved) and `partial: true` says the old draft is still in Drafts.
+
+**"flagged \Deleted but not removed ... (do not retry)"** / **"unchanged: the server refused to flag it as deleted"** (`delete_email` with `permanent: true`)
+- The permanent removal didn't happen. With the first message the result has `partial: true` and the email is flagged deleted; your mail client purges it. With the second nothing changed. Either way `deleted` is false.
 
 **"Server refused to copy UID ... ; nothing changed"**
 - The server refused the copy a move or delete starts with. Nothing was changed; check that the target folder exists (`list_folders`) and that your account may write to it.

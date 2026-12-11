@@ -532,6 +532,23 @@ describe('configuration', () => {
     for (const name of ['move_email', 'delete_email']) {
       assert.match(tool(name).description, /without MOVE and UIDPLUS.*flagged \\Deleted/, `${name}: what true means there`);
     }
+    assert.match(tool('delete_email').description, /partial: true.*permanent=true: flagged \\Deleted but not removed/);
+    const offTools = toolDefinitions(load(base));
+    assert.doesNotMatch(offTools.find((t) => t.name === 'delete_email').description, /permanent=true:/);
+  });
+
+  it('counts MOVE and UIDPLUS as present on an IMAP4rev2-only server (RFC 9051 Appendix E)', async () => {
+    const { hasCap } = await import('../server.js');
+    const session = (caps, enabled = []) => ({ capabilities: new Map(caps.map((c) => [c, true])), enabled: new Set(enabled) });
+    for (const name of ['MOVE', 'UIDPLUS']) {
+      assert.equal(hasCap(session(['IMAP4rev2']), name), true, `${name}: folded into rev2`);
+      assert.equal(hasCap(session(['IMAP4rev1', 'IMAP4rev2'], ['IMAP4REV2']), name), true, `${name}: rev2 enabled`);
+      assert.equal(hasCap(session(['IMAP4rev1']), name), false, `${name}: rev1 without it`);
+      assert.equal(hasCap(session(['IMAP4rev1', 'IMAP4rev2']), name), false, `${name}: rev2 offered, not enabled`);
+      assert.equal(hasCap(session(['IMAP4rev1', name]), name), true, `${name}: listed`);
+    }
+    assert.equal(hasCap(session(['IMAP4rev2']), 'X-NOT-FOLDED'), false);
+    assert.equal(hasCap({}, 'MOVE'), false, 'no capabilities yet');
   });
 
   it('IMAP_CONNECTION_TIMEOUT wins over the old IMAP_AUTH_TIMEOUT name', async () => {
