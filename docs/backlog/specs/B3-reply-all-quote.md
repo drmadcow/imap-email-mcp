@@ -87,3 +87,10 @@ README tools table and an example ("reply all to the last email from Sam, quotin
 | Docs: README doesn't say the HTML attribution is a `<p>` | Fixed: README and the `quote_original` description say "the attribution in a <p>, the text in a <blockquote>" |
 | `dateValue` declared below its first use | Fixed: moved above the reply helpers |
 | Plain reply to your own message now errors (2.0 addressed it to you) | by design (owner, 2026-12-11) |
+
+#### Leftover nits (fix check 1)
+
+- F8: a reply's quote fetches the original's whole source (`server.js:502`, `replyContext`), as `get_email`'s `readMessage` does (`server.js:322`); bound both.
+- N2: `send_email` without `reply_to_uid` rejecting `reply_all`/`quote_original` (`server.js:1285`) is untested; add `send_email` to the loop at `test/server.test.js:551`.
+- N3: `mailFromArgs`'s doc comment (`server.js:638`) doesn't name its required `{ replyAll }` options parameter.
+- N4: the `reply_all: true` wording of the no-address error (`server.js:567`) is unpinned (`test/server.test.js:543` covers only Reply-To/From); whether that sentence should suggest `reply_all` is the owner's call.
