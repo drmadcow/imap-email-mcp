@@ -82,3 +82,27 @@ entries gain `index` (stable order) and `embedded: true` for embedded images.
   Trash/Junk and merging by date across folders.
 
 ## Review
+
+### B6 review (PR #7), step 1
+
+| Finding | Outcome |
+|---|---|
+| F1: an `all_folders` `total_matches` counts a message once per folder while `messages` lists it once | Fixed in the docs (by design in the code: the per-folder SEARCH counts are all that is known, and only the fetched candidates have a Message-ID): the `search_emails` description and README say `total_matches` adds up each folder's matches and `duplicates_skipped` counts the copies left out. Description test asserts it |
+| F2: with `has_attachment` the shared budget runs out and later folders are still reported in `folders_searched`; `folder_limit_reached` named nowhere | Fixed: once the budget is spent, the remaining folders are not opened or searched; they are listed in `folders_not_scanned` (and `scan_limit_reached: true`), so `folders_searched` lists only folders the scan reached. Description and README name `folder_limit_reached`, `folders_not_scanned` and the folder-by-folder, INBOX-first budget. The scan-cap test asserts `folders_searched: ['INBOX']` and `folders_not_scanned` (red on the old code) |
+| F3: `get_draft`'s attachment list changed too, undocumented and untested | Fixed: README row, "Since 2.0" line, paragraph and `get_draft`'s description say so; `list_drafts carries the same fields` asserts `get_draft`'s list on the draft fixture. `update_draft` no longer fetches BODYSTRUCTURE (`readMessage(..., { structure: false })`); new test "update_draft does not fetch the body structure it never shows" (red on the old code) |
+| F4: `searchText` counts the 1,000 cap in UTF-16 units; the schema counts code points | Fixed: code points (a string over 2,000 units is refused without counting). Test: 1,000 emoji accepted, 1,001 refused (red on the old code) |
+| F5: without a BODYSTRUCTURE, `has_attachments` is absent and `get_email` lists no attachments | Fixed: `get_email`/`get_draft` fall back to mailparser's list (2.0's shape, without `index`/`embedded`) instead of an empty list that would say "no attachments"; listing keeps leaving `has_attachments` out (reporting `false` would be a guess), and the listing descriptions and README say so. New test strips BODYSTRUCTURE from the server's FETCH (red on the old code) |
+| F6: the PR body's test counts don't add up | Fixed in the PR body: 25 fail against the base (24 new plus the extended configuration test), 108 pass |
+| F7.1: `previews: false` pinned only for `list_emails` | Fixed: the test also runs `search_emails` (one folder and `all_folders`) and `list_drafts` with `previews: false` and checks no preview and no content FETCH (each mutation now red) |
+| F7.2: "a lost connection still fails it" unpinned | Fixed: new test drops the connection on Archive's EXAMINE and expects an error (red without `if (!client.usable) throw err`) |
+| F7.3: case-insensitive `hasFlag` untested | Fixed: new test with `\seen`/`\FLAGGED` stored (red with an exact comparison). Provider-specific star flags (Yahoo) are not `\Flagged` and are not reported: the IMAP truth, by design |
+| F7.4: the `\NonExistent` filter has no fixture | Test added (a `\NonExistent` folder is neither searched nor tried). The line itself stays as defence in depth: imapflow already adds `\Noselect` to a `\NonExistent` entry (`commands/list.js:105-112`), so removing only it can't be caught; by design |
+| F7.5: a blank criterion meaning "not given" untested | Fixed: `subject: '   '` lists all 11 (red when blanks are kept) |
+| F7.6: the merge's UID tie-break is dead in practice | By design: it makes the order a total order in the comparator instead of relying on sort stability and push order |
+| Nit: a one-folder search doesn't name its folder | Fixed: `list_emails` and one-folder `search_emails` results carry `folder` (as `list_drafts` does); new test |
+| Nit: `duplicates_skipped` is a floor | By design: it counts the copies left out of the returned list (copies past `limit` would not have been listed anyway); now documented so |
+| Nit: a 160-code-point cut can separate a combining mark | By design (same as PR #1's nit b): surrogate-safe is what matters |
+| Nit: `decodedSize` assumes 76-character lines | By design: only the fallback when mailparser doesn't list the part, and labelled an estimate |
+| Nit: `list_drafts` lacks the untrusted-content note | Fixed: description carries `UNTRUSTED`; description test |
+| Nit: `update_draft` fetches an unused BODYSTRUCTURE | Fixed (see F3) |
+| Nit: the size lookup's `partId` match | No action: pi's probe confirms mailparser's `partId` is the IMAP part number |

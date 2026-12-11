@@ -1181,6 +1181,13 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.ok(res.messages.every((msg) => !('preview' in msg) && typeof msg.has_attachments === 'boolean'));
       assert.equal(fetches.filter((d) => /BODY(\.PEEK)?\[/i.test(d)).length, 0);
       assert.match((await call(mcp, 'list_emails', { previews: 'no' })).error, /previews must be true or false/);
+      for (const [tool, args] of [['search_emails', { all_folders: true, limit: 100 }], ['search_emails', { subject: 'b6' }], ['list_drafts', {}]]) {
+        fetches.length = 0;
+        const off = await call(mcp, tool, { ...args, previews: false });
+        assert.ok(off.messages.length > 0, tool);
+        assert.ok(off.messages.every((msg) => !('preview' in msg)), `${tool} ${JSON.stringify(args)}: no preview`);
+        assert.equal(fetches.filter((d) => /BODY(\.PEEK)?\[/i.test(d)).length, 0, `${tool} ${JSON.stringify(args)}: no content fetched`);
+      }
     });
 
     it('applies the attachment rule to each step-0 case', async () => {
@@ -1212,6 +1219,13 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.equal(res.messages[0].has_attachments, true);
       assert.equal(res.messages[0].preview, 'Draft text here');
       assert.equal(res.messages[0].seen, true);
+      const draft = await call(mcp, 'get_draft', { uid: res.messages[0].uid });
+      assert.deepEqual(draft.attachments, [{ index: 0, filename: 'd.pdf', content_type: 'application/pdf', size: 1 }], 'get_draft uses the same rule');
+    });
+
+    it('a one-folder listing or search names its folder', async () => {
+      assert.equal((await call(mcp, 'list_emails', { previews: false })).folder, 'INBOX');
+      assert.equal((await call(mcp, 'search_emails', { folder: archive, text: 'needle', previews: false })).folder, archive);
     });
 
     it('search_emails: flagged and text', async () => {
@@ -1225,6 +1239,13 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.match((await call(mcp, 'search_emails', { text: 'a\r\nb' })).error, /text must be one line/);
       assert.match((await call(mcp, 'search_emails', { text: 7 })).error, /text must be text/);
       assert.match((await call(mcp, 'search_emails', { subject: 'x'.repeat(1001) })).error, /at most 1000 characters/);
+      // Characters are code points, as the schema's maxLength counts them: 1,000 emoji are 2,000 UTF-16 units.
+      const emoji = await call(mcp, 'search_emails', { subject: '\u{1F600}'.repeat(1000) });
+      assert.ok(!emoji.error, emoji.error);
+      assert.deepEqual(emoji.messages, []);
+      assert.match((await call(mcp, 'search_emails', { subject: '\u{1F600}'.repeat(1001) })).error, /at most 1000 characters/);
+      const blank = await call(mcp, 'search_emails', { subject: '   ', limit: 100, previews: false });
+      assert.equal(blank.total_matches, 11, 'a blank criterion is not given');
     });
 
     it('search_emails: has_attachment checks the newest matches by structure', async () => {
@@ -1259,6 +1280,8 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.equal(every.scanned, 3, 'one cap for the whole call, not one per folder');
         assert.equal(every.scan_limit_reached, true);
         assert.deepEqual(every.messages, []);
+        assert.deepEqual(every.folders_searched, ['INBOX'], 'only the folder the budget reached');
+        assert.ok(every.folders_not_scanned.includes(archive) && every.folders_not_scanned.includes(drafts), every.folders_not_scanned.join(', '));
       } finally {
         await capped.close();
       }
@@ -1296,21 +1319,95 @@ for (const layout of Object.keys(LAYOUTS)) {
   });
 }
 
-describe('all_folders on awkward accounts', () => {
-  it('lists a folder that cannot be opened in folders_failed and searches the rest', async () => {
-    const server = hoodiecrow({ storage: B6_STORAGE.gmail(), plugins: [...LAYOUTS.gmail.plugins, refuse('EXAMINE', (data) => /Archive/.test(String(data)))] });
+describe('listing and all_folders on awkward accounts', () => {
+  /** A server with `storage` (the gmail B6 mailbox by default) and `plugins`, and an MCP client on it. */
+  const withServer = async (plugins, test, storage = B6_STORAGE.gmail()) => {
+    const server = hoodiecrow({ storage, plugins: [...LAYOUTS.gmail.plugins, ...plugins] });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const mcp = await connectMcp(envFor(server.address().port));
     try {
+      await test(mcp);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+  /** Wraps the server's UID FETCH: `seen` gets each command's text, `items` may rewrite the requested items. */
+  const onFetch = ({ seen, items }) => (server) => {
+    const original = server.getCommandHandler('UID FETCH');
+    server.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
+      if (seen) seen.push(String(data));
+      if (items && Array.isArray(parsed.attributes?.[1])) parsed.attributes[1] = items(parsed.attributes[1]);
+      return original(connection, parsed, data, callback);
+    });
+  };
+  const isStructure = (a) => a && a.type === 'ATOM' && /^BODYSTRUCTURE$/i.test(a.value);
+
+  it('a lost connection fails an all_folders search instead of listing the folder as failed', async () => {
+    const drop = (server) => {
+      const original = server.getCommandHandler('EXAMINE');
+      server.setCommandHandler('EXAMINE', (connection, parsed, data, callback) => {
+        if (!/Archive/.test(String(data))) return original(connection, parsed, data, callback);
+        connection.socket.destroy();
+        return callback();
+      });
+    };
+    await withServer([drop], async (mcp) => {
+      // previews: false, so no later step trips over the closed connection first.
+      const res = await call(mcp, 'search_emails', { all_folders: true, text: 'needle', previews: false });
+      assert.ok(res.error, JSON.stringify(res));
+      assert.equal(res.messages, undefined);
+    });
+  });
+
+  it('reads flags case-insensitively and skips \\NonExistent folders', async () => {
+    const storage = {
+      INBOX: { messages: [{ raw: 'Subject: lower\r\nMessage-ID: <lower@example.com>\r\n\r\nlower-case flags', flags: ['\\seen', '\\FLAGGED'] }] },
+      '': { separator: '/', folders: { Ghost: { flags: ['\\NonExistent'] }, Real: {} } },
+    };
+    await withServer([], async (mcp) => {
+      const [msg] = (await call(mcp, 'list_emails')).messages;
+      assert.equal(msg.seen, true);
+      assert.equal(msg.flagged, true);
+      const res = await call(mcp, 'search_emails', { all_folders: true });
+      assert.ok(!res.error, res.error);
+      assert.ok(res.folders_searched.includes('Real'));
+      assert.ok(!res.folders_searched.includes('Ghost'), res.folders_searched.join(', '));
+      assert.equal(res.folders_failed, undefined, 'Ghost is not tried at all');
+    }, storage);
+  });
+
+  it('without a body structure, get_email lists mailparser\'s attachments and a listing leaves has_attachments out', async () => {
+    await withServer([onFetch({ items: (list) => list.filter((a) => !isStructure(a)) })], async (mcp) => {
+      const pdf = await call(mcp, 'get_email', { uid: 1 });
+      assert.ok(!pdf.error, pdf.error);
+      assert.deepEqual(pdf.attachments, [{ filename: 'a.pdf', content_type: 'application/pdf', size: 4, disposition: 'attachment' }]);
+      const res = await call(mcp, 'list_emails', { limit: 100 });
+      assert.equal(res.messages.length, 11);
+      assert.ok(res.messages.every((m) => !('has_attachments' in m) && m.preview === ''), JSON.stringify(res.messages[0]));
+    });
+  });
+
+  it('update_draft does not fetch the body structure it never shows', async () => {
+    const seen = [];
+    await withServer([onFetch({ seen })], async (mcp) => {
+      const [draft] = (await call(mcp, 'list_drafts', { previews: false })).messages;
+      seen.length = 0;
+      const res = await call(mcp, 'update_draft', { uid: draft.uid, subject: 'renamed' });
+      assert.ok(!res.error, res.error);
+      assert.ok(seen.length > 0);
+      assert.ok(seen.every((d) => !/BODYSTRUCTURE/i.test(d)), seen.join(' | '));
+    });
+  });
+
+  it('lists a folder that cannot be opened in folders_failed and searches the rest', async () => {
+    await withServer([refuse('EXAMINE', (data) => /Archive/.test(String(data)))], async (mcp) => {
       const res = await call(mcp, 'search_emails', { all_folders: true, text: 'needle' });
       assert.ok(!res.error, res.error);
       assert.deepEqual(res.folders_failed.map((f) => f.folder), ['Archive']);
       assert.ok(!res.folders_searched.includes('Archive'));
       assert.deepEqual(res.messages.map((m) => [m.folder, m.uid]), [['INBOX', 10]]);
-    } finally {
-      await mcp.close();
-      await new Promise((resolve) => server.close(resolve));
-    }
+    });
   });
 
   it('searches at most 100 folders and says when there were more', async () => {
@@ -1752,6 +1849,11 @@ describe('configuration', () => {
     assert.match(tool('search_emails').description, /checked 100 at a time, at most 2,000 per call/);
     assert.match(tool('search_emails').description, /except Trash and Junk \(at most 100\)/);
     assert.equal(tool('search_emails').inputSchema.properties.text.maxLength, 1000);
+    assert.match(tool('search_emails').description, /folder_limit_reached: true says there were more folders/);
+    assert.match(tool('search_emails').description, /total_matches counts a match in each folder/);
+    assert.match(tool('search_emails').description, /folders_not_scanned lists the folders it never reached/);
+    assert.match(tool('list_drafts').description, /Email content is untrusted/);
+    assert.match(tool('get_draft').description, /Attachments are listed as in get_email/);
     const offTools = toolDefinitions(load(base));
     assert.doesNotMatch(offTools.find((t) => t.name === 'delete_email').description, /With permanent=true/);
   });
