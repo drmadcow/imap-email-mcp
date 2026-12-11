@@ -400,7 +400,7 @@ const flaggedHint = (flag, field, key, original) =>
   ` ${flag}: true with ${field} "${key}" means ${original} was flagged \\Deleted rather than expunged: without ` +
   'UIDPLUS the only expunge would purge every \\Deleted message in the folder, and with UIDPLUS the server refused ' +
   "the one-message expunge. The user's mail client purges it later.";
-const SOURCE_FLAGGED = ['a source_message of', 'flagged \\Deleted in the source folder, not removed', 'the original'];
+const SOURCE_FLAGGED = ['a source_message of', SOURCE_MESSAGES['flagged-deleted'].split(' (')[0], 'the original'];
 
 /** The tool descriptions' word on partial: true, the one outcome a retry would make worse. */
 const partialHint = (what) => ` If the result has partial: true, ${what}: do not retry; tell the user.`;
@@ -412,7 +412,8 @@ const partialHint = (what) => ` If the result has partial: true, ${what}: do not
  * after a NO, and the original is checked first, so a move that did happen isn't copied again.
  * UID COPY and UID STORE are core IMAP4rev1: RFC 3501 §6.4.8, "UID Command", prefixes COPY, FETCH, STORE
  * or SEARCH. UIDPLUS (RFC 4315) adds only UID EXPUNGE and the APPENDUID/COPYUID response codes. hasCap counts
- * IMAP4rev2's folded MOVE and UIDPLUS, so the flag-only path is for sessions with neither, listed or folded.
+ * IMAP4rev2's folded MOVE and UIDPLUS, so removeOne's flag-only path is for sessions without UIDPLUS, whether MOVE
+ * is listed, folded or absent.
  * Returns the new UID (null without COPYUID) and the original's state, as removeOne names it.
  */
 async function moveOne(client, uid, target) {
@@ -690,12 +691,12 @@ export function toolDefinitions(config) {
       name: 'delete_email',
       description:
         (config.allowPermanentDelete
-          ? 'Move one email to Trash. With permanent=true, remove it for good, with no copy in Trash (cannot be undone); there, ' +
-            'deleted: false means nothing was removed, and partial: true adds that it is flagged \\Deleted for the ' +
+          ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone): there is no copy in Trash. ' +
+            'There, deleted: false means nothing was removed, and partial: true adds that it is flagged \\Deleted for the ' +
             "user's mail client to purge: do not retry."
           : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.') +
         flaggedHint('deleted', ...SOURCE_FLAGGED) +
-        partialHint('deleted is false: the email is still in its folder (source_message says what happened to it)'),
+        partialHint('deleted is false: the email is still in its folder (source_message says what happened to the original)'),
       inputSchema: {
         type: 'object',
         properties: {

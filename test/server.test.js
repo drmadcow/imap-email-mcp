@@ -537,8 +537,8 @@ describe('configuration', () => {
     }
     assert.match(tool('update_draft').description, /updated: true with an old_draft of "flagged \\Deleted, not removed" means the old draft was/);
     assert.match(tool('update_draft').description, flaggedCause);
-    assert.match(tool('delete_email').description, /permanent=true, remove it for good, with no copy in Trash/);
-    assert.match(tool('delete_email').description, /\(source_message says what happened to it\)/);
+    assert.match(tool('delete_email').description, /permanent=true, remove it for good \(cannot be undone\): there is no copy in Trash/);
+    assert.match(tool('delete_email').description, /\(source_message says what happened to the original\)/);
     assert.match(tool('delete_email').description, /With permanent=true.*deleted: false means nothing was removed.*partial: true/);
     const offTools = toolDefinitions(load(base));
     assert.doesNotMatch(offTools.find((t) => t.name === 'delete_email').description, /With permanent=true/);
