@@ -690,6 +690,8 @@ describe('servers that refuse part of a move', () => {
       assert.ok(!updated.error, updated.error);
       assert.equal(updated.updated, true);
       assert.match(updated.old_draft, /flagged \\Deleted, not removed/);
+      const draftKey = (await mcp.listTools()).tools.find((t) => t.name === 'update_draft').description.match(/old_draft of "([^"]+)"/)[1];
+      assert.ok(updated.old_draft.startsWith(`${draftKey} (`), `the quoted key "${draftKey}" is the real old_draft up to " ("`);
     });
   });
 
@@ -706,7 +708,9 @@ describe('servers that refuse part of a move', () => {
       assert.deepEqual([moved.moved, moved.partial], [true, undefined]);
       assert.match(moved.source_message, /^flagged \\Deleted in the source folder, not removed/);
       const description = (await mcp.listTools()).tools.find((t) => t.name === 'move_email').description;
-      assert.ok(description.includes(`"${moved.source_message.split(' (')[0]}"`), 'the description quotes the real message');
+      // the description quotes the message up to its parenthetical advice (quotedKey); pin that split here
+      const key = description.match(/source_message of "([^"]+)"/)[1];
+      assert.ok(moved.source_message.startsWith(`${key} (`), `the quoted key "${key}" is the real message up to " ("`);
       const inbox = await inspect(port, 'INBOX');
       assert.ok(inbox.find((m) => m.uid === 9).flags.includes('\\Deleted'), 'flagged, not expunged');
       assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');

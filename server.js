@@ -391,6 +391,16 @@ const SOURCE_MESSAGES = {
   'not-flagged': 'still in the source folder: copied, but the server refused to flag the original as deleted (do not retry)',
 };
 
+/** update_draft's old_draft for each state removeOne returns. */
+const OLD_DRAFT_MESSAGES = {
+  removed: 'removed',
+  'flagged-deleted': 'flagged \\Deleted, not removed (your mail client will purge it)',
+  'not-flagged': 'still in Drafts: the new version was saved, but the server refused to flag the old one (do not retry)',
+};
+
+/** The part of a result message a description quotes: the text before its parenthetical advice, " (…)". */
+const quotedKey = (message) => message.split(' (')[0];
+
 /**
  * What a true flag next to a flagged-not-removed message means. Only UIDPLUS decides whether one message can be
  * expunged (imapflow's messageDelete picks UID EXPUNGE only with it); MOVE decides only whether a move needs the
@@ -400,7 +410,7 @@ const flaggedHint = (flag, field, key, original) =>
   ` ${flag}: true with ${field} "${key}" means ${original} was flagged \\Deleted rather than expunged: without ` +
   'UIDPLUS the only expunge would purge every \\Deleted message in the folder, and with UIDPLUS the server refused ' +
   "the one-message expunge. The user's mail client purges it later.";
-const SOURCE_FLAGGED = ['a source_message of', SOURCE_MESSAGES['flagged-deleted'].split(' (')[0], 'the original'];
+const SOURCE_FLAGGED = ['a source_message of', quotedKey(SOURCE_MESSAGES['flagged-deleted']), 'the original'];
 
 /** The tool descriptions' word on partial: true, the one outcome a retry would make worse. */
 const partialHint = (what) => ` If the result has partial: true, ${what}: do not retry; tell the user.`;
@@ -645,7 +655,7 @@ export function toolDefinitions(config) {
       name: 'update_draft',
       description:
         'Replace a draft. Fields you leave out keep their current values. The new version is saved before the old one is removed.' +
-        flaggedHint('updated', 'an old_draft of', 'flagged \\Deleted, not removed', 'the old draft') +
+        flaggedHint('updated', 'an old_draft of', quotedKey(OLD_DRAFT_MESSAGES['flagged-deleted']), 'the old draft') +
         partialHint('the new version was saved but the old one is still in Drafts'),
       inputSchema: {
         type: 'object',
@@ -691,8 +701,8 @@ export function toolDefinitions(config) {
       name: 'delete_email',
       description:
         (config.allowPermanentDelete
-          ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone): there is no copy in Trash. ' +
-            'There, deleted: false means nothing was removed, and partial: true adds that it is flagged \\Deleted for the ' +
+          ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone): there is no copy in Trash, and ' +
+            'deleted: false means nothing was removed; partial: true says it is flagged \\Deleted for the ' +
             "user's mail client to purge: do not retry."
           : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.') +
         flaggedHint('deleted', ...SOURCE_FLAGGED) +
@@ -861,11 +871,7 @@ export const handlers = {
         folder,
         new_uid: res.uid ?? null,
         old_uid: uid,
-        old_draft: {
-          removed: 'removed',
-          'flagged-deleted': 'flagged \\Deleted, not removed (your mail client will purge it)',
-          'not-flagged': 'still in Drafts: the new version was saved, but the server refused to flag the old one (do not retry)',
-        }[removed],
+        old_draft: OLD_DRAFT_MESSAGES[removed],
       };
     });
   },
