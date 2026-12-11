@@ -529,9 +529,16 @@ describe('configuration', () => {
     for (const name of ['move_email', 'delete_email', 'update_draft']) {
       assert.match(tool(name).description, /partial: true.*do not retry/, `${name} says what partial means`);
     }
+    const flaggedCause = /flagged \\Deleted rather than expunged: without UIDPLUS the only expunge would purge every \\Deleted message in the folder, and with UIDPLUS the server refused the one-message expunge/;
     for (const name of ['move_email', 'delete_email']) {
-      assert.match(tool(name).description, /true with a source_message of "flagged \\Deleted …, not removed" means the original couldn't be expunged/, `${name}: what true means there`);
+      assert.match(tool(name).description, /true with a source_message of "flagged \\Deleted in the source folder, not removed" means the original was/, `${name}: what true means there`);
+      assert.match(tool(name).description, flaggedCause, `${name}: the cause is UIDPLUS or a refusal`);
+      assert.doesNotMatch(tool(name).description, /…|neither MOVE/, `${name}: no stale wording`);
     }
+    assert.match(tool('update_draft').description, /updated: true with an old_draft of "flagged \\Deleted, not removed" means the old draft was/);
+    assert.match(tool('update_draft').description, flaggedCause);
+    assert.match(tool('delete_email').description, /permanent=true, remove it for good, with no copy in Trash/);
+    assert.match(tool('delete_email').description, /\(source_message says what happened to it\)/);
     assert.match(tool('delete_email').description, /With permanent=true.*deleted: false means nothing was removed.*partial: true/);
     const offTools = toolDefinitions(load(base));
     assert.doesNotMatch(offTools.find((t) => t.name === 'delete_email').description, /With permanent=true/);
@@ -683,6 +690,27 @@ describe('servers that refuse part of a move', () => {
       assert.ok(!updated.error, updated.error);
       assert.equal(updated.updated, true);
       assert.match(updated.old_draft, /flagged \\Deleted, not removed/);
+    });
+  });
+
+  it('a server with MOVE but no UIDPLUS removes on delete, and flags without an expunge after a refused MOVE', async () => {
+    await withServer('plain', ['MOVE'], async (mcp, port) => {
+      const del = await call(mcp, 'delete_email', { uid: 11 });
+      assert.ok(!del.error, del.error);
+      assert.deepEqual([del.deleted, del.partial, del.source_message], [true, undefined, 'removed']);
+      assert.ok(!(await inspect(port, 'INBOX')).some((m) => m.uid === 11), 'MOVE removed it');
+    });
+    await withServer('plain', ['MOVE', refuse('UID MOVE')], async (mcp, port) => {
+      const moved = await call(mcp, 'move_email', { uid: 9, target_folder: LAYOUTS.plain.archive });
+      assert.ok(!moved.error, moved.error);
+      assert.deepEqual([moved.moved, moved.partial], [true, undefined]);
+      assert.match(moved.source_message, /^flagged \\Deleted in the source folder, not removed/);
+      const description = (await mcp.listTools()).tools.find((t) => t.name === 'move_email').description;
+      assert.ok(description.includes(`"${moved.source_message.split(' (')[0]}"`), 'the description quotes the real message');
+      const inbox = await inspect(port, 'INBOX');
+      assert.ok(inbox.find((m) => m.uid === 9).flags.includes('\\Deleted'), 'flagged, not expunged');
+      assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
+      assert.equal((await inspect(port, LAYOUTS.plain.archive)).filter((m) => m.parsed.subject === 'Message 9').length, 1);
     });
   });
 

@@ -391,10 +391,16 @@ const SOURCE_MESSAGES = {
   'not-flagged': 'still in the source folder: copied, but the server refused to flag the original as deleted (do not retry)',
 };
 
-/** What true with a "flagged \\Deleted …, not removed" source_message means, whatever the server advertises. */
-const flaggedHint = (flag) =>
-  ` ${flag}: true with a source_message of "flagged \\Deleted …, not removed" means the original couldn't be expunged ` +
-  "(the server has neither MOVE nor UIDPLUS, or refused the expunge); the user's mail client purges it later.";
+/**
+ * What a true flag next to a flagged-not-removed message means. Only UIDPLUS decides whether one message can be
+ * expunged (imapflow's messageDelete picks UID EXPUNGE only with it); MOVE decides only whether a move needs the
+ * copy-and-remove fallback, so the cause is stated in terms of UIDPLUS and the refusal.
+ */
+const flaggedHint = (flag, field, key, original) =>
+  ` ${flag}: true with ${field} "${key}" means ${original} was flagged \\Deleted rather than expunged: without ` +
+  'UIDPLUS the only expunge would purge every \\Deleted message in the folder, and with UIDPLUS the server refused ' +
+  "the one-message expunge. The user's mail client purges it later.";
+const SOURCE_FLAGGED = ['a source_message of', 'flagged \\Deleted in the source folder, not removed', 'the original'];
 
 /** The tool descriptions' word on partial: true, the one outcome a retry would make worse. */
 const partialHint = (what) => ` If the result has partial: true, ${what}: do not retry; tell the user.`;
@@ -638,6 +644,7 @@ export function toolDefinitions(config) {
       name: 'update_draft',
       description:
         'Replace a draft. Fields you leave out keep their current values. The new version is saved before the old one is removed.' +
+        flaggedHint('updated', 'an old_draft of', 'flagged \\Deleted, not removed', 'the old draft') +
         partialHint('the new version was saved but the old one is still in Drafts'),
       inputSchema: {
         type: 'object',
@@ -651,7 +658,7 @@ export function toolDefinitions(config) {
       name: 'move_email',
       description:
         'Move one email to another folder (archive, junk, a custom folder).' +
-        flaggedHint('moved') +
+        flaggedHint('moved', ...SOURCE_FLAGGED) +
         partialHint('moved is false: the email was copied to the target but is still in the source folder'),
       inputSchema: {
         type: 'object',
@@ -683,12 +690,12 @@ export function toolDefinitions(config) {
       name: 'delete_email',
       description:
         (config.allowPermanentDelete
-          ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone); there, ' +
+          ? 'Move one email to Trash. With permanent=true, remove it for good, with no copy in Trash (cannot be undone); there, ' +
             'deleted: false means nothing was removed, and partial: true adds that it is flagged \\Deleted for the ' +
             "user's mail client to purge: do not retry."
           : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.') +
-        flaggedHint('deleted') +
-        partialHint('deleted is false: the email is still in its folder (source_message says whether a copy is in Trash)'),
+        flaggedHint('deleted', ...SOURCE_FLAGGED) +
+        partialHint('deleted is false: the email is still in its folder (source_message says what happened to it)'),
       inputSchema: {
         type: 'object',
         properties: {
