@@ -1,6 +1,6 @@
 {
   "name": "imap-email-mcp",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "MCP server for Claude Code that provides email capabilities through IMAP/SMTP. Read, search, compose, and manage emails from any IMAP provider.",
   "type": "module",
   "main": "index.js",
@@ -8,7 +8,8 @@
     "imap-email-mcp": "index.js"
   },
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [
     "mcp",
@@ -32,19 +33,28 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jdickey1/imap-email-mcp.git"
+    "url": "git+https://github.com/drmadcow/imap-email-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/jdickey1/imap-email-mcp/issues"
+    "url": "https://github.com/drmadcow/imap-email-mcp/issues"
   },
-  "homepage": "https://github.com/jdickey1/imap-email-mcp#readme",
+  "homepage": "https://github.com/drmadcow/imap-email-mcp#readme",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0",
-    "imap-simple": "^5.1.0",
-    "mailparser": "^3.7.2",
-    "nodemailer": "^6.9.16"
-  }
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "imapflow": "^2.12.2",
+    "mailparser": "^3.15.4",
+    "nodemailer": "^10.6.6"
+  },
+  "devDependencies": {
+    "hoodiecrow-imap": "^3.3.1",
+    "smtp-server": "^3.21.11"
+  },
+  "files": [
+    "index.js",
+    "server.js",
+    ".env.example"
+  ]
 }

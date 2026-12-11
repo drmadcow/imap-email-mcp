@@ -1,0 +1,373 @@
+// End-to-end tests: the MCP server runs in-process against a mock IMAP server (hoodiecrow-imap)
+// and a capturing SMTP server (smtp-server). Two IMAP layouts are covered:
+//   gmail - "/" separator, [Gmail]/... special-use folders, UIDPLUS and MOVE
+//   plain - "." separator, INBOX.Drafts/Sent/Trash, no SPECIAL-USE, UIDPLUS or MOVE
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
+import { SMTPServer } from 'smtp-server';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createServer, loadConfig } from '../server.js';
+
+const require = createRequire(import.meta.url);
+const hoodiecrow = require('hoodiecrow-imap');
+
+// 30 INBOX messages: UID i, dated 2026-01-i, even ones read.
+function inbox() {
+  const messages = [];
+  for (let i = 1; i <= 30; i++) {
+    const day = String(i).padStart(2, '0');
+    messages.push({
+      raw:
+        `From: Sender ${i} <sender${i}@example.com>\r\nTo: me@example.com\r\nSubject: Message ${i}\r\n` +
+        `Message-ID: <msg${i}@example.com>\r\nDate: ${new Date(`2026-01-${day}T12:00:00Z`).toUTCString()}\r\n` +
+        (i === 3 ? 'Reply-To: Replies <replies@example.com>\r\nReferences: <root@example.com> <parent@example.com>\r\n' : '') +
+        (i === 5 ? 'Content-Type: text/html; charset=utf-8\r\n\r\n<p>Hello <b>world</b> ' + 'x'.repeat(500) + '</p>' : `\r\nBody of message ${i}. ` + 'y'.repeat(i === 4 ? 5000 : 10)),
+      flags: i % 2 === 0 ? ['\\Seen'] : [],
+      internaldate: new Date(`2026-01-${day}T12:00:00Z`),
+    });
+  }
+  // A message another client flagged \Deleted but never expunged: must survive every operation.
+  messages.push({ raw: 'Subject: pending purge\r\nMessage-ID: <pending@example.com>\r\n\r\nkeep me', flags: ['\\Deleted'] });
+  return { messages };
+}
+
+const LAYOUTS = {
+  gmail: {
+    plugins: ['SPECIAL-USE', 'UIDPLUS', 'MOVE'],
+    storage: () => ({
+      INBOX: inbox(),
+      '': {
+        separator: '/',
+        folders: {
+          '[Gmail]': {
+            flags: ['\\Noselect'],
+            folders: {
+              Drafts: { 'special-use': '\\Drafts' },
+              'Sent Mail': { 'special-use': '\\Sent' },
+              Trash: { 'special-use': '\\Trash' },
+            },
+          },
+          Archive: {},
+        },
+      },
+    }),
+    drafts: '[Gmail]/Drafts',
+    sent: '[Gmail]/Sent Mail',
+    trash: '[Gmail]/Trash',
+  },
+  plain: {
+    plugins: [],
+    storage: () => ({
+      INBOX: inbox(),
+      'INBOX.': {
+        separator: '.',
+        folders: {
+          Drafts: { messages: [{ raw: 'Subject: other draft\r\n\r\nx', flags: ['\\Draft', '\\Deleted'] }] },
+          Sent: {},
+          Trash: {},
+          Archive: {},
+        },
+      },
+    }),
+    drafts: 'INBOX.Drafts',
+    sent: 'INBOX.Sent',
+    trash: 'INBOX.Trash',
+  },
+};
+
+async function startImap(layout) {
+  const server = hoodiecrow({ storage: LAYOUTS[layout].storage(), plugins: LAYOUTS[layout].plugins });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return server;
+}
+
+async function startSmtp() {
+  const received = [];
+  const server = new SMTPServer({
+    secure: false,
+    authOptional: true,
+    allowInsecureAuth: true,
+    disabledCommands: ['STARTTLS'],
+    logger: false,
+    onAuth(auth, session, cb) {
+      cb(null, { user: auth.username });
+    },
+    onData(stream, session, cb) {
+      const chunks = [];
+      stream.on('data', (c) => chunks.push(c));
+      stream.on('end', () => {
+        received.push({ envelope: session.envelope, raw: Buffer.concat(chunks).toString() });
+        cb();
+      });
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { server, received, port: server.server.address().port };
+}
+
+async function connectMcp(env) {
+  const server = createServer(loadConfig(env));
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  return client;
+}
+
+async function call(client, name, args = {}) {
+  const res = await client.callTool({ name, arguments: args });
+  const text = res.content[0].text;
+  if (res.isError) return { error: text };
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+async function inspect(port, folder) {
+  const c = new ImapFlow({ host: '127.0.0.1', port, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
+  await c.connect();
+  try {
+    await c.mailboxOpen(folder, { readOnly: true });
+    const out = [];
+    const status = await c.status(folder, { messages: true });
+    if (status.messages) {
+      for await (const m of c.fetch('1:*', { uid: true, flags: true, source: true })) {
+        out.push({ uid: m.uid, flags: [...m.flags], parsed: await simpleParser(m.source), raw: m.source.toString() });
+      }
+    }
+    return out;
+  } finally {
+    await c.logout();
+  }
+}
+
+function envFor(imapPort, extra = {}) {
+  return {
+    IMAP_HOST: '127.0.0.1',
+    IMAP_PORT: String(imapPort),
+    IMAP_TLS: 'false',
+    IMAP_USER: 'testuser',
+    IMAP_PASSWORD: 'testpass',
+    EMAIL_FROM: 'Me <me@example.com>',
+    ...extra,
+  };
+}
+
+for (const layout of Object.keys(LAYOUTS)) {
+  const L = LAYOUTS[layout];
+
+  describe(`${layout} layout`, () => {
+    let imap;
+    let port;
+    let mcp;
+
+    // A fresh mailbox for every test file section; tests below are ordered and share state.
+    before(async () => {
+      imap = await startImap(layout);
+      port = imap.address().port;
+      mcp = await connectMcp(envFor(port));
+    });
+    after(async () => {
+      await mcp.close();
+      await new Promise((resolve) => imap.close(resolve));
+    });
+
+    it('hides send_email and permanent delete by default', async () => {
+      const { tools } = await mcp.listTools();
+      const names = tools.map((t) => t.name);
+      assert.ok(!names.includes('send_email'));
+      assert.ok(names.includes('create_draft'));
+      const del = tools.find((t) => t.name === 'delete_email');
+      assert.equal(del.inputSchema.properties.permanent, undefined);
+      const res = await call(mcp, 'send_email', { to: 'x@example.com', subject: 's', body: 'b' });
+      assert.match(res.error, /Sending is disabled/);
+    });
+
+    it('lists folders with their real paths and special use', async () => {
+      const folders = await call(mcp, 'list_folders');
+      const paths = folders.map((f) => f.path);
+      for (const p of [L.drafts, L.sent, L.trash]) assert.ok(paths.includes(p), `${p} in ${paths}`);
+      assert.equal(folders.find((f) => f.path === L.sent).special_use, '\\Sent');
+    });
+
+    it('list_emails returns only the newest N, newest first', async () => {
+      const res = await call(mcp, 'list_emails', { limit: 5 });
+      assert.deepEqual(
+        res.messages.map((m) => m.subject),
+        ['pending purge', 'Message 30', 'Message 29', 'Message 28', 'Message 27']
+      );
+      assert.equal(res.total_matches, 31);
+    });
+
+    it('list_emails combines unseen_only and since_date', async () => {
+      const res = await call(mcp, 'list_emails', { unseen_only: true, since_date: '2026-01-21' });
+      const subjects = res.messages.map((m) => m.subject).filter((s) => s.startsWith('Message'));
+      assert.deepEqual(subjects, ['Message 29', 'Message 27', 'Message 25', 'Message 23', 'Message 21']);
+    });
+
+    it('rejects UID ranges, wildcards and junk', async () => {
+      for (const uid of ['1:*', '1,2', '*', 0, -1, 1.5, 'abc']) {
+        const res = await call(mcp, 'delete_email', { uid });
+        assert.ok(res.error, `uid ${JSON.stringify(uid)} should be rejected`);
+        assert.match(res.error, /single positive integer/);
+      }
+      assert.equal((await inspect(port, 'INBOX')).length, 31, 'nothing was deleted');
+    });
+
+    it('get_email truncates text, omits HTML unless asked, and does not mark as read', async () => {
+      const long = await call(mcp, 'get_email', { uid: 3 + 1, max_chars: 200 });
+      assert.equal(long.text.length, 200);
+      assert.equal(long.text_truncated, true);
+      const html = await call(mcp, 'get_email', { uid: 5 });
+      assert.equal(html.html, undefined);
+      assert.equal(html.has_html, true);
+      assert.match(html.text, /Hello/);
+      const withHtml = await call(mcp, 'get_email', { uid: 5, include_html: true });
+      assert.match(withHtml.html, /<b>world<\/b>/);
+      const flags = (await inspect(port, 'INBOX')).find((m) => m.uid === 5).flags;
+      assert.ok(!flags.includes('\\Seen'), 'reading must not set \\Seen');
+      assert.match((await call(mcp, 'get_email', { uid: 999 })).error, /No message with UID 999/);
+    });
+
+    it('search_emails matches subject and sender', async () => {
+      const res = await call(mcp, 'search_emails', { subject: 'Message 1', from: 'sender12' });
+      assert.deepEqual(res.messages.map((m) => m.uid), [12]);
+    });
+
+    it('create_draft saves to the real Drafts folder and blocks header injection', async () => {
+      const res = await call(mcp, 'create_draft', {
+        to: 'friend@example.com',
+        subject: 'Café ünïcode\r\nBcc: evil@attacker.example',
+        body: 'Draft body',
+        bcc: 'boss@example.com',
+      });
+      assert.equal(res.folder, L.drafts);
+      const drafts = await inspect(port, L.drafts);
+      const d = drafts.find((m) => m.parsed.subject?.startsWith('Café'));
+      assert.ok(d, 'draft saved');
+      assert.equal(d.parsed.subject, 'Café ünïcode Bcc: evil@attacker.example');
+      assert.equal(d.parsed.bcc.text, 'boss@example.com', 'only the real Bcc');
+      assert.ok(!/^Bcc: evil/im.test(d.raw), 'no injected header');
+      assert.match(d.raw, /^Subject: =\?UTF-8\?/m, 'non-ASCII subject is encoded');
+      assert.ok(d.flags.includes('\\Draft'));
+    });
+
+    it('create_draft as a reply threads correctly', async () => {
+      const res = await call(mcp, 'create_draft', { reply_to_uid: 3, body: 'Thanks!' });
+      assert.equal(res.subject, 'Re: Message 3');
+      assert.equal(res.to, 'Replies <replies@example.com>');
+      const d = (await inspect(port, L.drafts)).find((m) => m.parsed.subject === 'Re: Message 3');
+      assert.equal(d.parsed.inReplyTo, '<msg3@example.com>');
+      assert.deepEqual(d.parsed.references, ['<root@example.com>', '<parent@example.com>', '<msg3@example.com>']);
+    });
+
+    it('update_draft keeps unchanged fields and saves before removing the old draft', async () => {
+      const before = (await call(mcp, 'list_drafts')).messages.find((m) => m.subject === 'Re: Message 3');
+      const res = await call(mcp, 'update_draft', { uid: before.uid, body: 'Thanks again!' });
+      assert.equal(res.updated, true);
+      const drafts = await inspect(port, L.drafts);
+      const fresh = drafts.find((m) => m.uid === res.new_uid);
+      assert.equal(fresh.parsed.subject, 'Re: Message 3');
+      assert.deepEqual(fresh.parsed.to.value, [{ name: 'Replies', address: 'replies@example.com' }]);
+      assert.equal(fresh.parsed.text.trim(), 'Thanks again!');
+      assert.equal(fresh.parsed.inReplyTo, '<msg3@example.com>', 'threading kept');
+      const old = drafts.find((m) => m.uid === before.uid);
+      if (layout === 'gmail') {
+        assert.equal(old, undefined, 'old draft removed with UID EXPUNGE');
+      } else {
+        assert.ok(old.flags.includes('\\Deleted'), 'old draft only flagged without UIDPLUS');
+        assert.match(res.old_draft, /flagged/);
+        assert.ok(drafts.some((m) => m.parsed.subject === 'other draft'), 'unrelated \\Deleted draft untouched');
+      }
+      assert.match((await call(mcp, 'update_draft', { uid: 999, body: 'x' })).error, /No draft with UID 999/);
+    });
+
+    it('mark_email sets and clears flags', async () => {
+      const res = await call(mcp, 'mark_email', { uid: 7, seen: true, flagged: true });
+      assert.ok(res.flags.includes('\\Seen') && res.flags.includes('\\Flagged'));
+      const res2 = await call(mcp, 'mark_email', { uid: 7, seen: false });
+      assert.ok(!res2.flags.includes('\\Seen') && res2.flags.includes('\\Flagged'));
+    });
+
+    if (layout === 'gmail') {
+      it('move_email and delete_email move one message without purging others', async () => {
+        const moved = await call(mcp, 'move_email', { uid: 9, target_folder: 'Archive' });
+        assert.equal(moved.moved, true);
+        const del = await call(mcp, 'delete_email', { uid: 11 });
+        assert.equal(del.moved_to, L.trash);
+        const inbox = await inspect(port, 'INBOX');
+        assert.ok(!inbox.some((m) => m.uid === 9 || m.uid === 11));
+        assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
+        assert.ok((await inspect(port, L.trash)).some((m) => m.parsed.subject === 'Message 11'));
+        const again = await call(mcp, 'delete_email', { uid: del.new_uid, folder: L.trash });
+        assert.match(again.error, /already in Trash/);
+        assert.match((await call(mcp, 'delete_email', { uid: 13, permanent: true })).error, /disabled/);
+      });
+
+      it('permanent delete, when enabled, removes only that message', async () => {
+        const client = await connectMcp(envFor(port, { ALLOW_PERMANENT_DELETE: 'true' }));
+        const res = await call(client, 'delete_email', { uid: 13, permanent: true });
+        assert.equal(res.permanent, true);
+        const inbox = await inspect(port, 'INBOX');
+        assert.ok(!inbox.some((m) => m.uid === 13));
+        assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
+        await client.close();
+      });
+    } else {
+      it('refuses moves and deletes that could purge other messages (no MOVE/UIDPLUS)', async () => {
+        assert.match((await call(mcp, 'delete_email', { uid: 11 })).error, /neither MOVE nor UIDPLUS/);
+        assert.match((await call(mcp, 'move_email', { uid: 9, target_folder: 'INBOX.Archive' })).error, /neither MOVE nor UIDPLUS/);
+        const client = await connectMcp(envFor(port, { ALLOW_PERMANENT_DELETE: 'true' }));
+        assert.match((await call(client, 'delete_email', { uid: 11, permanent: true })).error, /lacks UIDPLUS/);
+        await client.close();
+        assert.equal((await inspect(port, 'INBOX')).length, 31);
+      });
+    }
+
+    it('send_email (when enabled) sends, threads, and files a copy in Sent', async () => {
+      const smtp = await startSmtp();
+      const client = await connectMcp(
+        envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
+      );
+      const res = await call(client, 'send_email', {
+        reply_to_uid: 3,
+        body: 'Sent reply',
+        bcc: 'hidden@example.com',
+      });
+      assert.equal(res.sent, true);
+      assert.equal(res.sent_copy, `saved to "${L.sent}"`);
+      assert.equal(smtp.received.length, 1);
+      const wire = smtp.received[0];
+      assert.deepEqual(
+        wire.envelope.rcptTo.map((r) => r.address).sort(),
+        ['hidden@example.com', 'replies@example.com']
+      );
+      assert.ok(!/^Bcc:/im.test(wire.raw), 'Bcc header not sent over the wire');
+      const onWire = await simpleParser(wire.raw);
+      assert.equal(onWire.inReplyTo, '<msg3@example.com>');
+      const copy = (await inspect(port, L.sent)).find((m) => m.parsed.messageId === res.message_id);
+      assert.ok(copy, 'copy in Sent with the same Message-ID');
+      assert.equal(copy.parsed.bcc.text, 'hidden@example.com', 'Sent copy keeps Bcc for the record');
+      assert.ok(copy.flags.includes('\\Seen'));
+      await client.close();
+      await new Promise((resolve) => smtp.server.close(resolve));
+    });
+  });
+}
+
+describe('missing Drafts folder', () => {
+  it('reports it instead of guessing a folder that does not exist', async () => {
+    const server = hoodiecrow({ storage: { INBOX: {} }, plugins: [] });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const mcp = await connectMcp(envFor(server.address().port));
+    const res = await call(mcp, 'create_draft', { to: 'a@example.com', subject: 's' });
+    assert.match(res.error, /Could not find the drafts folder.*IMAP_DRAFTS_FOLDER/);
+    await mcp.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+});
