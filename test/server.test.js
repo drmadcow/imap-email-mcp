@@ -155,13 +155,18 @@ async function call(client, name, args = {}) {
 
 /**
  * A description quotes a flagged result as `<field> of "<key>"`, where the key is the value up to its parenthetical
- * advice, " (…)" (server.js's quotedKey). Pins that the tool's description quotes one, and that it is the real value.
+ * advice, " (…)" (server.js's quotedKey). Pins that the tool's description quotes exactly one key for the field, and
+ * that the key is the start of the value. Only for values in SOURCE_MESSAGES/OLD_DRAFT_MESSAGES, which carry that
+ * advice; delete_email's permanent branch messages are in no map and aren't quoted.
  */
 async function assertQuotesValue(mcp, tool, field, value) {
-  const { description } = (await mcp.listTools()).tools.find((t) => t.name === tool);
-  const quoted = description.match(new RegExp(`${field} of "([^"]+)"`));
-  assert.ok(quoted, `${tool}'s description must quote the flagged ${field}`);
-  assert.ok(value.startsWith(`${quoted[1]} (`), `${tool}: the quoted ${field} "${quoted[1]}" is the real value up to " ("`);
+  const found = (await mcp.listTools()).tools.find((t) => t.name === tool);
+  assert.ok(found, `${tool} must be in the tool list`);
+  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hits = [...found.description.matchAll(new RegExp(`${escaped} of "([^"]+)"`, 'g'))];
+  assert.equal(hits.length, 1, `${tool}'s description must quote the flagged ${field} exactly once`);
+  const key = hits[0][1];
+  assert.ok(value.startsWith(`${key} (`), `${tool}: the quoted ${field} "${key}" is the real value up to " ("`);
 }
 
 async function inspect(port, folder) {

@@ -385,8 +385,8 @@ async function originalState(client, uid) {
 }
 
 /**
- * move_email's and delete_email's source_message for each state moveOne returns. The descriptions quote the
- * 'flagged-deleted' entry through quotedKey when the tool list is built, so this map must keep that entry.
+ * move_email's and delete_email's source_message for each state moveOne returns. SOURCE_FLAGGED quotes the
+ * 'flagged-deleted' entry through quotedKey at module scope, so without that entry the server doesn't start.
  */
 const SOURCE_MESSAGES = {
   removed: 'removed',
