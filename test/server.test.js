@@ -37,6 +37,8 @@ function inbox() {
 
 // Messages that real mailboxes contain and the INBOX fixture doesn't.
 const BIG_BODY = 'z'.repeat(120000);
+// One more code point than a reply quotes, each outside the BMP (two UTF-16 code units): base64, so the raw is ASCII.
+const ASTRAL_BODY = Buffer.from('\u{1F600}'.repeat(50001)).toString('base64').replace(/.{76}/g, '$&\r\n');
 function oddFolder() {
   return {
     messages: [
@@ -50,6 +52,53 @@ function oddFolder() {
       },
       // UID 3: a body larger than the max_chars ceiling
       { raw: `Subject: huge\r\nMessage-ID: <huge@example.com>\r\n\r\n${BIG_BODY}` },
+      // UIDs 4-9: originals for reply_all and quoting. The owner is me@example.com (EMAIL_FROM) and, in the replies
+      // tests, alias@example.com (SMTP_USER), in any case.
+      {
+        raw:
+          'From: Sam <sam@example.com>\r\nReply-To: Sam Lists <sam.reply@example.com>\r\n' +
+          'To: Me <ME@Example.com>, Alice <alice@example.com>, sam.reply@example.com\r\n' +
+          'Cc: alias@example.com, Bob <bob@example.com>, ALICE@example.com, Carol <carol@example.com>\r\n' +
+          'Subject: plans\r\nDate: Tue, 02 Jun 2026 09:30:00 +0000\r\nMessage-ID: <plans@example.com>\r\n\r\n' +
+          'Line one\r\n\r\nLine three\r\n',
+      },
+      {
+        raw:
+          'From: Sam <sam@example.com>\r\nTo: me@example.com\r\nSubject: html original\r\n' +
+          'Date: Tue, 02 Jun 2026 09:30:00 +0000\r\nMessage-ID: <htmlorig@example.com>\r\nMIME-Version: 1.0\r\n' +
+          'Content-Type: multipart/alternative; boundary="b1"\r\n\r\n' +
+          '--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nWatch <script>alert(1)</script> & "this"\r\n' +
+          '--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' +
+          '<p>ORIGINAL-HTML-MARKER <img src="http://tracker.example/x.png"></p>\r\n--b1--\r\n',
+      },
+      {
+        raw:
+          'From: Me <me@example.com>\r\nTo: ME@example.com\r\nCc: Dave <dave@example.com>, Erin <erin@example.com>\r\n' +
+          'Subject: from me\r\nMessage-ID: <fromme@example.com>\r\n\r\nnote\r\n',
+      },
+      {
+        raw:
+          'From: me@example.com\r\nTo: alias@example.com\r\nCc: Me <ME@EXAMPLE.COM>\r\n' +
+          'Subject: all me\r\nMessage-ID: <allme@example.com>\r\n\r\nnote\r\n',
+      },
+      {
+        raw:
+          'From: long@example.com\r\nSubject: long original\r\nMessage-ID: <long@example.com>\r\n\r\n' +
+          `${'q'.repeat(99)}\r\n`.repeat(600),
+      },
+      {
+        raw:
+          'From: Original <a@original.example>\r\n' +
+          'To: "X, Y <evil@attacker.example>" <to@original.example>, Me <me@example.com>\r\n' +
+          'Cc: "Z <evil2@attacker.example>, W" <cc@original.example>\r\n' +
+          'Subject: tricky all\r\nMessage-ID: <trickyall@example.com>\r\n\r\nhello\r\n',
+      },
+      // UID 10: a long original outside the BMP, for the quote's cap in code points
+      {
+        raw:
+          'From: astral@example.com\r\nSubject: astral original\r\nMessage-ID: <astral@example.com>\r\nMIME-Version: 1.0\r\n' +
+          `Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${ASTRAL_BODY}\r\n`,
+      },
     ],
   };
 }
@@ -417,6 +466,140 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(d.parsed.to.value.map((a) => a.address), ['a@original.example']);
     });
 
+    describe('replies: reply_all and the quoted original', () => {
+      let client;
+      before(async () => {
+        client = await connectMcp(envFor(port, { SMTP_USER: 'alias@example.com' }));
+      });
+      after(async () => {
+        await client.close();
+      });
+      const reply = (uid, args) => call(client, 'create_draft', { reply_to_uid: uid, reply_to_folder: L.odd, ...args });
+      const saved = async (subject) => (await inspect(port, L.drafts)).find((m) => m.parsed.subject === `Re: ${subject}`);
+      const addresses = (field) => (field ? field.value.map((a) => a.address.toLowerCase()) : []);
+
+      it('reply_all: To is Reply-To plus the original To, Cc the original Cc, without your own addresses or repeats', async () => {
+        const res = await reply(4, { reply_all: true, subject: 'all', body: 'Thanks' });
+        assert.ok(!res.error, res.error);
+        const d = await saved('all');
+        assert.deepEqual(addresses(d.parsed.to), ['sam.reply@example.com', 'alice@example.com']);
+        assert.deepEqual(addresses(d.parsed.cc), ['bob@example.com', 'carol@example.com'], 'alias (SMTP_USER) and the repeated alice are gone');
+        assert.equal(d.parsed.to.value[0].name, 'Sam Lists');
+        assert.equal(res.to, 'Sam Lists <sam.reply@example.com>, Alice <alice@example.com>');
+        assert.equal(res.cc, 'Bob <bob@example.com>, Carol <carol@example.com>');
+
+        await reply(4, { subject: 'one', body: 'Thanks' });
+        const one = await saved('one');
+        assert.deepEqual(addresses(one.parsed.to), ['sam.reply@example.com'], 'without reply_all: Reply-To only');
+        assert.equal(one.parsed.cc, undefined);
+
+        await reply(6, { reply_all: true, subject: 'fallback' });
+        const fallback = await saved('fallback');
+        assert.deepEqual(addresses(fallback.parsed.to), ['dave@example.com'], 'an empty To takes the first Cc');
+        assert.deepEqual(addresses(fallback.parsed.cc), ['erin@example.com']);
+
+        for (const args of [{ reply_all: true }, {}]) {
+          assert.match((await reply(7, { ...args, subject: 'nobody' })).error, /No one to reply to: every address .* is your own/);
+        }
+        assert.equal(await saved('nobody'), undefined, 'nothing saved');
+      });
+
+      it('an explicit to or cc replaces the computed field', async () => {
+        await reply(4, { reply_all: true, subject: 'cc given', cc: 'Zed <zed@example.com>' });
+        const ccGiven = await saved('cc given');
+        assert.deepEqual(addresses(ccGiven.parsed.to), ['sam.reply@example.com', 'alice@example.com']);
+        assert.deepEqual(addresses(ccGiven.parsed.cc), ['zed@example.com']);
+        await reply(4, { reply_all: true, subject: 'to given', to: 'bob@example.com' });
+        const toGiven = await saved('to given');
+        assert.deepEqual(addresses(toGiven.parsed.to), ['bob@example.com']);
+        assert.deepEqual(addresses(toGiven.parsed.cc), ['alice@example.com', 'carol@example.com'], 'computed Cc without the given To');
+      });
+
+      it('quotes the original below the body: attribution, "> " on every line, a cap, and no quote when asked', async () => {
+        await reply(4, { subject: 'quoted', body: 'Thanks\n' });
+        const quoted = await saved('quoted');
+        assert.equal(
+          quoted.parsed.text.replace(/\n$/, ''),
+          'Thanks\n\nOn Tue, 02 Jun 2026 09:30:00 +0000, Sam wrote:\n> Line one\n> \n> Line three'
+        );
+        assert.equal(quoted.parsed.html, false, 'no HTML part unless the reply has html');
+
+        await reply(1, { subject: 'undated', body: 'ok' });
+        const undated = await saved('undated');
+        assert.equal(undated.parsed.text.replace(/\n$/, ''), 'ok\n\na@example.com wrote:\n> x', 'an unparsable Date: no "On <date>,"');
+
+        await reply(8, { subject: 'long', body: 'ok' });
+        const lines = (await saved('long')).parsed.text.replace(/\n$/, '').split('\n');
+        assert.equal(lines[2], 'long@example.com wrote:');
+        const quotedLines = lines.slice(3);
+        assert.ok(quotedLines.every((l) => l.startsWith('> ')), 'every quoted line starts with "> "');
+        assert.equal(quotedLines.at(-1), '> [quoted text truncated]');
+        assert.equal(quotedLines.slice(0, -1).map((l) => l.slice(2)).join('\n').length, 50000, 'the original is cut at 50,000 characters');
+
+        await reply(10, { subject: 'astral', body: 'ok' });
+        const astral = (await saved('astral')).parsed.text.replace(/\n$/, '').split('\n');
+        assert.deepEqual(astral.slice(3), [`> ${'\u{1F600}'.repeat(50000)}`, '> [quoted text truncated]'], 'the cap counts code points and splits none');
+
+        assert.match((await reply(3, { subject: 'no sender' })).error, /No one to reply to: the original has no address in its Reply-To\/From\. Give to\./);
+        await reply(3, { subject: 'no sender', to: 'x@example.com', body: 'ok' });
+        assert.equal((await saved('no sender')).parsed.text.split('\n')[2], 'the sender wrote:', 'an original without From');
+
+        await reply(4, { subject: 'unquoted', body: 'Just this', quote_original: false });
+        assert.equal((await saved('unquoted')).parsed.text.trim(), 'Just this');
+
+        assert.match((await reply(4, { subject: 'bad', reply_all: 'yes' })).error, /reply_all must be true or false/);
+        for (const key of ['reply_all', 'quote_original']) {
+          const res = await call(client, 'create_draft', { to: 'a@example.com', subject: 'not a reply', [key]: false });
+          assert.match(res.error, new RegExp(`${key} is used only with reply_to_uid`));
+        }
+      });
+
+      it("the HTML quote is the original's text, escaped; the original's HTML is never copied", async () => {
+        await reply(5, { subject: 'html quote', body: 'Plain', html: '<p>Mine</p>' });
+        const d = await saved('html quote');
+        assert.ok(d.parsed.html.startsWith('<p>Mine</p><p>On Tue, 02 Jun 2026 09:30:00 +0000, Sam wrote:</p><blockquote>'), d.parsed.html);
+        assert.match(d.parsed.html, /<blockquote>Watch &lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; &quot;this&quot;<\/blockquote>/);
+        assert.doesNotMatch(d.parsed.html, /<script|ORIGINAL-HTML-MARKER|tracker\.example/);
+        assert.match(d.parsed.text, /^> Watch <script>alert\(1\)<\/script> & "this"$/m, 'the text quote is the text as written');
+        await reply(4, { subject: 'html lines', body: 'b', html: '<p>h</p>' });
+        assert.match((await saved('html lines')).parsed.html, /<blockquote>Line one<br><br>Line three<\/blockquote>$/);
+      });
+
+      it('with reply_all a display name holding "," and "<" never becomes a recipient', async () => {
+        await reply(9, { reply_all: true, subject: 'tricky all' });
+        const d = await saved('tricky all');
+        assert.deepEqual(addresses(d.parsed.to), ['a@original.example', 'to@original.example']);
+        assert.deepEqual(addresses(d.parsed.cc), ['cc@original.example']);
+        await reply(2, { reply_all: true, subject: 'tricky name' });
+        assert.deepEqual(addresses((await saved('tricky name')).parsed.to), ['a@original.example']);
+      });
+
+      it('send_email with reply_all sends to To and Cc and quotes the original', async () => {
+        const smtp = await startSmtp();
+        const sender = await connectMcp(
+          envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false', SMTP_USER: 'alias@example.com' })
+        );
+        try {
+          const res = await call(sender, 'send_email', { reply_to_uid: 4, reply_to_folder: L.odd, reply_all: true, body: 'Sent' });
+          assert.ok(res.sent, res.error);
+          const wire = smtp.received.at(-1);
+          assert.deepEqual(
+            wire.envelope.rcptTo.map((r) => r.address.toLowerCase()).sort(),
+            ['alice@example.com', 'bob@example.com', 'carol@example.com', 'sam.reply@example.com']
+          );
+          const quote = /^Sent\n\nOn Tue, 02 Jun 2026 09:30:00 \+0000, Sam wrote:\n> Line one$/m;
+          assert.match((await simpleParser(wire.raw)).text, quote);
+          assert.equal(res.sent_copy, `saved to "${L.sent}"`);
+          const copy = (await inspect(port, L.sent)).find((m) => m.parsed.messageId === res.message_id);
+          assert.ok(copy, 'a Sent copy with the same Message-ID');
+          assert.match(copy.parsed.text, quote, 'the Sent copy carries the quote');
+        } finally {
+          await sender.close();
+          await new Promise((resolve) => smtp.server.close(resolve));
+        }
+      });
+    });
+
     it('get_draft returns the HTML body', async () => {
       await call(mcp, 'create_draft', { to: 'h@example.com', subject: 'html draft', body: 'plain', html: '<p>rich</p>' });
       const listed = (await call(mcp, 'list_drafts')).messages.find((m) => m.subject === 'html draft');
@@ -775,6 +958,34 @@ describe('a server that refuses SEARCH', () => {
   });
 });
 
+describe('a reply reads the original\'s content only to quote it', () => {
+  it('fetches BODY[] with the quote and not without it', async () => {
+    const fetches = [];
+    const countFetches = (server) => {
+      const original = server.getCommandHandler('UID FETCH');
+      server.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
+        fetches.push(String(data));
+        return original(connection, parsed, data, callback);
+      });
+    };
+    const server = await startImap('gmail', [countFetches]);
+    const mcp = await connectMcp(envFor(server.address().port));
+    try {
+      const content = () => fetches.filter((d) => /BODY(\.PEEK)?\[\]/i.test(d)).length;
+      const unquoted = await call(mcp, 'create_draft', { reply_to_uid: 4, reply_to_folder: 'Odd', quote_original: false });
+      assert.ok(!unquoted.error, unquoted.error);
+      assert.ok(fetches.length > 0, 'the envelope was fetched');
+      assert.equal(content(), 0, 'no content fetch without the quote');
+      const quoted = await call(mcp, 'create_draft', { reply_to_uid: 4, reply_to_folder: 'Odd' });
+      assert.ok(!quoted.error, quoted.error);
+      assert.equal(content(), 1, 'one content fetch for the quote');
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
 describe('configuration', () => {
   const base = { IMAP_HOST: 'h', IMAP_USER: 'u', IMAP_PASSWORD: 'p' };
   it('reports invalid numbers instead of silently using defaults', async () => {
@@ -833,6 +1044,23 @@ describe('configuration', () => {
     }
     assert.equal(hasCap(session(['IMAP4rev2']), 'X-NOT-FOLDED'), false);
     assert.equal(hasCap({}, 'MOVE'), false, 'no capabilities yet');
+  });
+
+  it('your own addresses for replies: EMAIL_FROM\'s address, SMTP_USER and IMAP_USER, lower-case', async () => {
+    const { loadConfig: load, ownAddresses } = await import('../server.js');
+    const env = { IMAP_HOST: 'h', IMAP_PASSWORD: 'p', IMAP_USER: 'Box@Example.com', SMTP_USER: 'Login@Example.com', EMAIL_FROM: '"Me, Really" <Me@Example.com>' };
+    assert.deepEqual([...ownAddresses(load(env))].sort(), ['box@example.com', 'login@example.com', 'me@example.com']);
+  });
+
+  it('create_draft and send_email take reply_all and quote_original as booleans', async () => {
+    const { loadConfig: load, toolDefinitions } = await import('../server.js');
+    const tools = toolDefinitions(load({ ...base, ALLOW_SEND: 'true' }));
+    for (const name of ['create_draft', 'send_email']) {
+      const props = tools.find((t) => t.name === name).inputSchema.properties;
+      assert.equal(props.reply_all.type, 'boolean', name);
+      assert.equal(props.quote_original.type, 'boolean', name);
+      assert.match(props.quote_original.description, /at most 50,000 characters.*Default true/);
+    }
   });
 
   it('IMAP_CONNECTION_TIMEOUT wins over the old IMAP_AUTH_TIMEOUT name', async () => {

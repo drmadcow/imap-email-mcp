@@ -15,7 +15,7 @@ confirmed or approved. Nothing is merged without the owner's say-so.
 |---|---|---|---|---|---|
 | **B1** | CI on GitHub Actions (tests and audit, Node 20 and 22, Linux and Windows) and Dependabot | S | JeremyYowell | [B1](specs/B1-ci-dependabot.md) | To do |
 | **B2** | `send_draft`: send a saved draft exactly as written, then remove it from Drafts | S | aylacullen | [B2](specs/B2-send-draft.md) | PR #3 |
-| **B3** | Better replies: `reply_all` and a quoted original | S | aylacullen | [B3](specs/B3-reply-all-quote.md) | To do |
+| **B3** | Better replies: `reply_all` and a quoted original | S | aylacullen | [B3](specs/B3-reply-all-quote.md) | PR #4 |
 | **B4** | Signature file appended to new mail and replies | S | aylacullen | [B4](specs/B4-signature.md) | To do |
 | **B5** | Require TLS on STARTTLS connections (SMTP and IMAP) | XS | aylacullen | [B5](specs/B5-require-tls.md) | To do |
 | **B6** | Richer listing and search: previews, flags, attachments, starred, any text, all folders | M | aylacullen | [B6](specs/B6-listing-search.md) | To do |
