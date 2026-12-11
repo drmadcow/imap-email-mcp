@@ -190,10 +190,11 @@ Once configured, use natural language:
 - Run `list_folders` and set `IMAP_DRAFTS_FOLDER`, `IMAP_SENT_FOLDER` or `IMAP_TRASH_FOLDER` to the right path
 
 **"flagged \Deleted in the source folder" / "lacks UIDPLUS"**
-- Your server has neither MOVE nor UIDPLUS, so it can only remove a message by purging every message marked deleted in the folder, which could remove mail another client marked. Moves and deletes therefore copy the message and only flag the original as deleted; your mail client purges it later. Permanent deletion is refused on these servers.
+- Your server has neither MOVE nor UIDPLUS, so it can only remove a message by purging every message marked deleted in the folder, which could remove mail another client marked. Moves and deletes therefore copy the message and only flag the original as deleted; your mail client purges it later. The result still says `moved: true`/`deleted: true`, with this message in `source_message`. Permanent deletion is refused on these servers.
 
 **"still in the source folder ... (do not retry)"** / **"still in Drafts ... (do not retry)"** (the result has `partial: true`)
-- The message was copied (or the new draft saved), but the server refused to flag the original as deleted, so it is now in both places. `moved`/`deleted` are false. Don't retry, which would make another copy: delete the original in your mail client.
+- The message was copied (or the new draft saved), but the server refused to flag the original as deleted, so it is now in both places. Don't retry, which would make another copy: delete the original in your mail client.
+- For `move_email` and `delete_email`, `moved`/`deleted` are false. For `update_draft`, `updated` stays true (the new version was saved) and `partial: true` says the old draft is still in Drafts.
 
 **"Server refused to copy UID ... ; nothing changed"**
 - The server refused the copy a move or delete starts with. Nothing was changed; check that the target folder exists (`list_folders`) and that your account may write to it.
@@ -215,7 +216,7 @@ Once configured, use natural language:
 - Gmail and `.`-separated servers work: folder paths and Drafts/Sent/Trash come from the server, not hard-coded names.
 - Headers are encoded by nodemailer: no header injection, non-ASCII subjects display correctly.
 - `list_emails` fetches only the messages it returns; filters combine.
-- `get_email` returns long bodies in windows (`max_chars`, 100 to 100,000; `offset` for the text and `html_offset` for the HTML, each with its `*_next_offset`, and `*_past_end` when an offset is past the end) and HTML only on request.
+- `get_email` returns long bodies in windows (`max_chars`, 100 to 100,000; `offset` for the text and `html_offset` for the HTML, each with its `*_next_offset`, and `*_past_end` when an offset is at or past the end) and HTML only on request.
 - A server refusal of SEARCH is reported as an error, not as "no messages"; a malformed `Date:` header no longer breaks listings; numeric settings are validated at startup.
 - New: threaded replies (`reply_to_uid`), `move_email`, `mark_email`, Sent-folder copies.
 - Dependencies: `imap-simple`/`imap` (unmaintained) replaced by `imapflow`; nodemailer 6 → 10 (clears 20+ advisories). `npm audit` is clean.

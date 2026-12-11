@@ -209,14 +209,6 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.ok(names.includes('create_draft'));
       const del = tools.find((t) => t.name === 'delete_email');
       assert.equal(del.inputSchema.properties.permanent, undefined);
-      const tool = (name) => tools.find((t) => t.name === name);
-      const maxChars = tool('get_email').inputSchema.properties.max_chars;
-      assert.deepEqual([maxChars.minimum, maxChars.maximum], [100, 100000], 'the schema states the bounds the code enforces');
-      assert.match(tool('get_email').description, /text_past_end/);
-      assert.match(tool('get_draft').description, /_past_end/);
-      for (const name of ['move_email', 'delete_email', 'update_draft']) {
-        assert.match(tool(name).description, /partial: true.*do not retry/, `${name} says what partial means`);
-      }
       const res = await call(mcp, 'send_email', { to: 'x@example.com', subject: 's', body: 'b' });
       assert.match(res.error, /Sending is disabled/);
     });
@@ -525,6 +517,23 @@ describe('configuration', () => {
     assert.match(validateConfig(load({ ...base, MAX_BODY_CHARS: '1' })).join('\n'), /MAX_BODY_CHARS must be from 100 to 100000/);
     assert.deepEqual(validateConfig(load({ ...base, MAX_BODY_CHARS: '100' })), []);
   });
+  it('the tool schemas and descriptions state the bounds and results the code has', async () => {
+    const { loadConfig: load, toolDefinitions } = await import('../server.js');
+    const tools = toolDefinitions(load({ ...base, ALLOW_PERMANENT_DELETE: 'true' }));
+    const tool = (name) => tools.find((t) => t.name === name);
+    for (const name of ['get_email', 'get_draft']) {
+      const maxChars = tool(name).inputSchema.properties.max_chars;
+      assert.deepEqual([maxChars.minimum, maxChars.maximum], [100, 100000], `${name}: the bounds the code enforces`);
+      assert.match(tool(name).description, /_past_end\)? means the offset was at or past the end/);
+    }
+    for (const name of ['move_email', 'delete_email', 'update_draft']) {
+      assert.match(tool(name).description, /partial: true.*do not retry/, `${name} says what partial means`);
+    }
+    for (const name of ['move_email', 'delete_email']) {
+      assert.match(tool(name).description, /without MOVE and UIDPLUS.*flagged \\Deleted/, `${name}: what true means there`);
+    }
+  });
+
   it('IMAP_CONNECTION_TIMEOUT wins over the old IMAP_AUTH_TIMEOUT name', async () => {
     const { loadConfig: load } = await import('../server.js');
     assert.equal(load({ ...base, IMAP_AUTH_TIMEOUT: '7000' }).imap.connectionTimeout, 7000);
@@ -568,6 +577,31 @@ describe('a server that refuses to flag messages \\Deleted', () => {
     assert.equal(deleted.moved_to, LAYOUTS.plain.trash);
     assert.ok((await inspect(port, 'INBOX')).some((m) => m.uid === 8));
     assert.ok((await inspect(port, LAYOUTS.plain.trash)).some((m) => m.parsed.subject === 'Message 8'));
+    await mcp.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+});
+
+describe('a server that refuses to copy', () => {
+  it('reports "nothing changed" and changes nothing', async () => {
+    const refuseUidCopy = (server) => {
+      server.setCommandHandler('UID COPY', (connection, parsed, data, callback) => {
+        connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'No' }] }, 'UID COPY', parsed, data);
+        return callback();
+      });
+    };
+    const server = await startImap('plain', [refuseUidCopy]);
+    const port = server.address().port;
+    const mcp = await connectMcp(envFor(port));
+    for (const [tool, args, target] of [
+      ['move_email', { uid: 9, target_folder: LAYOUTS.plain.archive }, LAYOUTS.plain.archive],
+      ['delete_email', { uid: 9 }, LAYOUTS.plain.trash],
+    ]) {
+      const res = await call(mcp, tool, args);
+      assert.match(res.error, /Server refused to copy UID 9 to ".*"; nothing changed/, tool);
+      assert.ok(!(await inspect(port, 'INBOX')).find((m) => m.uid === 9).flags.includes('\\Deleted'), `${tool}: original not flagged`);
+      assert.ok(!(await inspect(port, target)).some((m) => m.parsed.subject === 'Message 9'), `${tool}: no copy`);
+    }
     await mcp.close();
     await new Promise((resolve) => server.close(resolve));
   });

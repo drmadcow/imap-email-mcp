@@ -378,8 +378,9 @@ const partialHint = (what) => ` If the result has partial: true, ${what}: do not
  * Move one message. With MOVE (or COPY + UID EXPUNGE under UIDPLUS) the source copy is gone.
  * Without either, the message is copied and the source only flagged \Deleted: a plain EXPUNGE
  * would also purge every other \Deleted message in the folder.
- * UID COPY and UID STORE are core IMAP4rev1 (RFC 3501 §6.4.8), not UIDPLUS: RFC 4315 adds only
- * UID EXPUNGE and the APPENDUID/COPYUID response codes, so this fallback needs no extension.
+ * UID COPY and UID STORE are core IMAP4rev1: RFC 3501 §6.4.8, "UID Command", takes COPY, FETCH,
+ * STORE or SEARCH as its argument. UIDPLUS (RFC 4315) adds only UID EXPUNGE and the APPENDUID/COPYUID
+ * response codes, so this fallback needs no extension (and IMAP4rev2 servers have MOVE anyway).
  * Returns the new UID (null without COPYUID) and the original's state, as removeOne names it.
  */
 async function moveOne(client, uid, target) {
@@ -591,7 +592,7 @@ export function toolDefinitions(config) {
       name: 'get_draft',
       description:
         'Read one draft by UID, including its HTML body. Long bodies come in windows, as in get_email ' +
-        '(offset for the text, html_offset for the HTML; *_past_end means the offset was past the end).',
+        '(offset for the text, html_offset for the HTML; *_past_end means the offset was at or past the end).',
       inputSchema: {
         type: 'object',
         properties: { uid: uidProp('Draft UID (from list_drafts)'), ...windowProps(config) },
@@ -622,6 +623,8 @@ export function toolDefinitions(config) {
       name: 'move_email',
       description:
         'Move one email to another folder (archive, junk, a custom folder).' +
+        ' On a server without MOVE and UIDPLUS, moved: true means the original is flagged \\Deleted, and the user\'s mail ' +
+        'client purges it later (source_message says so).' +
         partialHint('moved is false: the email was copied to the target but is still in the source folder'),
       inputSchema: {
         type: 'object',
@@ -655,6 +658,8 @@ export function toolDefinitions(config) {
         (config.allowPermanentDelete
           ? 'Move one email to Trash. With permanent=true, remove it for good (cannot be undone).'
           : 'Move one email to Trash (recoverable). Permanent deletion is disabled on this server.') +
+        ' On a server without MOVE and UIDPLUS, deleted: true means the original is flagged \\Deleted, and the user\'s mail ' +
+        'client purges it later (source_message says so).' +
         partialHint('deleted is false: the email was copied to Trash but is still in its folder'),
       inputSchema: {
         type: 'object',
@@ -893,12 +898,17 @@ export const handlers = {
         // either check can't turn into a "deleted" for a message that is still in the folder.
         const removed = await removeOne(client, uid);
         if (removed !== 'removed') {
+          // flagged but not purged is partial, like a copy whose original stayed; refused outright changed nothing
           return {
             deleted: false,
+            ...(removed === 'flagged-deleted' ? { partial: true } : {}),
             permanent: true,
             uid,
             folder,
-            message: removed === 'flagged-deleted' ? 'only flagged \\Deleted, not removed' : 'unchanged: the server refused to flag it',
+            message:
+              removed === 'flagged-deleted'
+                ? 'flagged \\Deleted but not removed: your mail client will purge it (do not retry)'
+                : 'unchanged: the server refused to flag it as deleted',
           };
         }
         return { deleted: true, permanent: true, uid, folder };
