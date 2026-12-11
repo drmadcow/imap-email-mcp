@@ -67,3 +67,14 @@ the workflow's actions are kept current by Dependabot, so the fork never drifts 
 | Nit (b) PLAN.md status column | Not changed: the Status column is the run's record, updated after a merge, not an item's. |
 | Nit (c) README sentence twice | Not changed: each is required by a different rule (D7, Build step 3). |
 | §5 two runs per push (push + pull_request) | Not changed: by design, the spec asks for both triggers on all branches. |
+
+#### Leftover nits (fix check 1)
+
+- N1: the deferred items need this heading so the leftover nits sweep finds them: done by this list.
+- N2 (`B1-ci-dependabot.md:58`): heading `, step 2` suffix: kept, it is the brief's required form.
+- N3 (`:65`): F4's outcome reads "Spec:" rather than "Fixed".
+- N4 (`:5`): the Goal says "the platforms the README supports" while Out of scope (`:53`) excludes macOS runners; state the boundary in the Goal.
+- N5 (`:65`): cite the Node 22 maintenance end date's source, and say the current LTS lines are 24 and 26.
+- N6 (`:62`): a dev-only bump (`hoodiecrow-imap`, `smtp-server`) that breaks the harness would show as a red Dependabot PR; one Out of scope line on handling it.
+- N7 (`:46-48`): record the observed state (Dependabot alerts 403, 2026-12-11) and check the Settings tab name ("Advanced Security" per GitHub docs, pi says "Security & Quality").
+- N8 (`:67`): PLAN.md doesn't define who updates the Status column; ask the owner.
