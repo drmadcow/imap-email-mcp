@@ -29,7 +29,10 @@ The owner's signature is appended to the mail the assistant writes, from a text 
   without a new body or html), before anything is saved or sent; a problem is an error ending "Nothing was saved or
   sent; fix the file and try again."
 - Not tested: an unreadable (EACCES) file, which has no portable setup on Windows CI (the missing and not-a-file cases
-  take the same path); the CRLF-body branch, which MIME hides (MailComposer writes CRLF, mailparser reads LF).
+  take the same path); the CRLF-body branch, which MIME hides (MailComposer writes CRLF, mailparser reads LF); the
+  size check after the read (a file that grows between the stat and the read has no portable setup).
+- Review step 1 (F1): "already has it" also counts a signature block, a `-- ` line in text or `<br>-- <br>` in HTML,
+  so a draft written before `SIGNATURE_FILE` changed keeps its old signature instead of getting a second one.
 
 ## Configuration
 
@@ -65,3 +68,16 @@ The owner's signature is appended to the mail the assistant writes, from a text 
 README configuration row and a short "Signature" section; `.env.example` line.
 
 ## Review
+
+### B4 review (PR #5), step 1
+
+| Finding | Outcome |
+|---|---|
+| F1: editing `SIGNATURE_FILE` before an `update_draft` of the draft's own body stacks two signatures | Fixed: `textHasSignature`/`htmlHasSignature` also count a `-- ` line (text) or `<br>-- <br>` (HTML), so the draft keeps the signature it has; README and step 0 say so. Test: "update_draft after SIGNATURE_FILE changed" (both layouts) |
+| F2: a new body with a kept HTML can carry two different signatures | By design: a kept part is never touched (spec), and a kept HTML already differs from a new body in everything, not only the signature (update_draft's existing rule). The rule is now pinned: a kept unsigned HTML stays unsigned when the body is updated (same test) |
+| F3: resolved path, read only with a new body, post-read size check untested | Fixed: config test asserts a relative path resolves from the start directory; "a file that is gone" asserts a subject-only `update_draft` succeeds; the post-read size check is in step 0's "Not tested" (no portable setup) |
+| F4: non-boolean `signature` tested only for `create_draft` | Fixed: also asserted for `update_draft` (draft unchanged) and `send_email` (nothing sent) |
+| §5 HTML quote runs into the signature on one line | Wrong: the attribution is a `<p>`, a block element, so it starts on its own line; B3's composition, unchanged |
+| §5 `~` not expanded | Fixed: README says so |
+| §5 symlinks, sync read, delimiter space, test isolation | Notes, no finding |
+| §6 `send_email` tools row doesn't mention the signature or the Sent copy | Fixed |

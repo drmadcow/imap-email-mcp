@@ -690,10 +690,19 @@ function withSignature({ text, html }, signature) {
   };
 }
 
-/** Whether a body already has the signature: in text, its lines as whole lines (any line endings); in HTML, the block withSignature writes. */
-const textHasSignature = (text, signature) =>
-  `\n${String(text ?? '').replace(/\r\n?/g, '\n')}\n`.includes(`\n${signature}\n`);
-const htmlHasSignature = (html, signature) => String(html ?? '').includes(`-- <br>${signatureHtml(signature)}`);
+/**
+ * Whether a body already has a signature: in text, a "-- " delimiter line or the signature's lines as whole lines (any
+ * line endings); in HTML, the "<br>-- <br>" delimiter withSignature writes or the current signature's block. The
+ * delimiter catches a signature written before SIGNATURE_FILE was edited, so an update never stacks two.
+ */
+const textHasSignature = (text, signature) => {
+  const t = `\n${String(text ?? '').replace(/\r\n?/g, '\n')}\n`;
+  return t.includes('\n-- \n') || t.includes(`\n${signature}\n`);
+};
+const htmlHasSignature = (html, signature) => {
+  const h = String(html ?? '');
+  return h.includes('<br>-- <br>') || h.includes(`-- <br>${signatureHtml(signature)}`);
+};
 
 /** reply_all and quote_original: booleans, and only with reply_to_uid. */
 function replyOptions(args) {
@@ -1028,8 +1037,8 @@ export function toolDefinitions(config) {
           signature: {
             type: 'boolean',
             description:
-              "With a new body or html: append the user's signature (SIGNATURE_FILE) unless that body already has it, " +
-              'so it never appears twice. A kept body stays as saved. Default true; false leaves it out.',
+              "With a new body or html: append the user's signature (SIGNATURE_FILE) unless that body already has one " +
+              '(a "-- " line, or the signature itself), so it never appears twice. A kept body stays as saved. Default true; false leaves it out.',
           },
         },
         required: ['uid'],
@@ -1269,7 +1278,7 @@ export const handlers = {
         date: new Date(),
       };
       if (signature) {
-        // A body that already has the signature (say, the draft's own body, edited) doesn't get a second one.
+        // A body that already has a signature (say, the draft's own body, edited, even if the file changed since) doesn't get a second one.
         const signed = withSignature(mail, signature);
         if (newBody && !textHasSignature(mail.text, signature)) mail.text = signed.text;
         if (newHtml && !htmlHasSignature(mail.html, signature)) mail.html = signed.html;

@@ -156,11 +156,11 @@ Add to your config file:
 | `list_drafts` | List drafts |
 | `get_draft` | Read one draft, with its HTML |
 | `create_draft` | New draft; `reply_to_uid` makes it a threaded reply that quotes the original's text (`quote_original: false` to leave it out); `reply_all: true` also addresses the original's To and Cc, leaving out your own addresses; signed from `SIGNATURE_FILE` when set (`signature: false` to leave it out) |
-| `update_draft` | Replace a draft; omitted fields keep their values; a new body gets the signature unless it already has it |
+| `update_draft` | Replace a draft; omitted fields keep their values; a new body gets the signature unless it already has one |
 | `move_email` | Move one email to another folder |
 | `mark_email` | Mark read/unread, flagged/unflagged |
 | `delete_email` | Move one email to Trash (`permanent: true` only with `ALLOW_PERMANENT_DELETE`) |
-| `send_email` | Send now, optionally as a threaded reply with `reply_all` and `quote_original` as in `create_draft` (only with `ALLOW_SEND`) |
+| `send_email` | Send now, optionally as a threaded reply with `reply_all` and `quote_original` as in `create_draft`; signed like `create_draft`, and so is its Sent copy (only with `ALLOW_SEND`) |
 | `send_draft` | Send a saved draft exactly as written (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts (only with `ALLOW_SEND`) |
 
 Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
@@ -174,9 +174,9 @@ Set `SIGNATURE_FILE` to a UTF-8 text file (at most 10 KB) and `create_draft` and
 - Plain text: your body, a blank line, `-- ` (the standard delimiter, with its trailing space), then the signature. With `html`, the HTML gets `<br><br>-- <br>` and the signature HTML-escaped, its line breaks as `<br>`.
 - In a reply the order is your body, the signature, then the quoted original, so the signature sits under what you wrote rather than at the end of the thread.
 - The file is read on every compose, so edits apply without a restart. Its CRLF or LF line breaks follow the body's, a leading BOM and trailing newlines are dropped, and an empty file means no signature.
-- `signature: false` leaves it out of one message. `update_draft` with a new `body` (or `html`) appends it unless that body already has it (the signature's lines as whole lines; in HTML, the block above), so editing a draft's own text never stacks signatures; without a new body the saved one is kept as is. `send_draft` sends the draft as saved and adds nothing.
+- `signature: false` leaves it out of one message. `update_draft` with a new `body` (or `html`) appends it unless that body already has one (a `-- ` line or the signature's lines as whole lines; in HTML, `<br>-- <br>` or the block above), so editing a draft's own text never stacks signatures, even after the file changed: the draft keeps the signature it was written with until you replace it in the body. Without a new body (or `html`) the saved part is kept as is, never signed. `send_draft` sends the draft as saved and adds nothing.
 - The path is your setting only: no tool argument or email content can choose it. At startup a missing, unreadable, non-UTF-8 or over-10 KB file stops the server; if the file goes missing later, a compose is an error naming `SIGNATURE_FILE`, and nothing is saved or sent without the signature.
-- A relative path is taken from the directory the server starts in; an absolute path is safer in MCP client configs.
+- A relative path is taken from the directory the server starts in; an absolute path is safer in MCP client configs. `~` is not expanded.
 
 ## Usage Examples
 

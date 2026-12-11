@@ -928,6 +928,8 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.equal(text(off), 'B');
         assert.equal(off.parsed.html, '<p>B</p>');
         assert.match((await call(client, 'create_draft', { to: 'a@example.com', subject: 's', signature: 'no' })).error, /signature must be true or false/);
+        assert.match((await call(client, 'update_draft', { uid: off.uid, body: 'C', signature: 'no' })).error, /signature must be true or false/);
+        assert.equal(text(await draft('sig off')), 'B', 'the draft is unchanged');
         writeFileSync(sigFile, SIG);
       });
 
@@ -957,6 +959,31 @@ for (const layout of Object.keys(LAYOUTS)) {
         writeFileSync(sigFile, SIG);
       });
 
+      it('update_draft after SIGNATURE_FILE changed: a body with a signature block keeps it, a kept part is untouched', async () => {
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig changed', body: 'One', html: '<p>One</p>' });
+        const saved = await call(client, 'get_draft', { uid: (await draft('sig changed')).uid });
+        writeFileSync(sigFile, 'Brand New\n');
+        try {
+          const u = await call(client, 'update_draft', {
+            uid: (await draft('sig changed')).uid,
+            body: saved.text.replace('One', 'Two'),
+            html: saved.html.replace('One', 'Two'),
+          });
+          assert.ok(!u.error, u.error);
+          const d = await draft('sig changed');
+          assert.equal(text(d), 'Two\n\n-- \nDaryl Q\n<b>WebSpider</b> & co', 'the old signature stays; no second one');
+          assert.equal(d.parsed.html, '<p>Two</p><br><br>-- <br>Daryl Q<br>&lt;b&gt;WebSpider&lt;/b&gt; &amp; co');
+          // A new body is signed; the kept HTML (saved unsigned) is left exactly as it was.
+          await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig kept', body: 'K', html: '<p>K</p>', signature: false });
+          await call(client, 'update_draft', { uid: (await draft('sig kept')).uid, body: 'K2' });
+          const k = await draft('sig kept');
+          assert.equal(text(k), 'K2\n\n-- \nBrand New');
+          assert.equal(k.parsed.html, '<p>K</p>', 'a kept part is never signed');
+        } finally {
+          writeFileSync(sigFile, SIG);
+        }
+      });
+
       it('a reply is body, signature, then the quote', async () => {
         await call(client, 'create_draft', { reply_to_uid: 4, reply_to_folder: L.odd, subject: 'sig reply', body: 'Thanks', html: '<p>Thanks</p>' });
         const d = await draft('Re: sig reply');
@@ -980,6 +1007,9 @@ for (const layout of Object.keys(LAYOUTS)) {
           const kept = await draft('sig gone');
           assert.match((await call(client, 'update_draft', { uid: kept.uid, body: 'C' })).error, /SIGNATURE_FILE .* does not exist/);
           assert.equal(text(await draft('sig gone')), 'B', 'the draft is unchanged');
+          const renamed = await call(client, 'update_draft', { uid: (await draft('sig gone')).uid, subject: 'sig gone 2' });
+          assert.ok(!renamed.error, 'without a new body the file is not read');
+          assert.equal(text(await draft('sig gone 2')), 'B');
           const smtp = await startSmtp();
           const sender = await connectMcp(
             envFor(port, { SIGNATURE_FILE: sigFile, ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
@@ -1002,6 +1032,8 @@ for (const layout of Object.keys(LAYOUTS)) {
           envFor(port, { SIGNATURE_FILE: sigFile, ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
         );
         try {
+          assert.match((await call(sender, 'send_email', { to: 'a@example.com', subject: 's', body: 'B', signature: 'no' })).error, /signature must be true or false/);
+          assert.equal(smtp.received.length, 0, 'nothing sent');
           const res = await call(sender, 'send_email', { to: 'a@example.com', subject: 'sig sent', body: 'Sent body' });
           assert.ok(res.sent, res.error);
           const signed = 'Sent body\n\n-- \nDaryl Q\n<b>WebSpider</b> & co';
@@ -1222,6 +1254,7 @@ describe('configuration', () => {
       const check = (path) => validateConfig(load({ ...base, SIGNATURE_FILE: path }));
       assert.deepEqual(validateConfig(load({ ...base, SIGNATURE_FILE: '  ' })), [], 'blank is unset');
       assert.equal(load(base).signatureFile, null);
+      assert.equal(load({ ...base, SIGNATURE_FILE: ' sig.txt ' }).signatureFile, join(process.cwd(), 'sig.txt'), 'resolved from the start directory');
       assert.deepEqual(check(file('ok.txt', 'Me\n')), []);
       assert.deepEqual(check(file('max.txt', 'x'.repeat(10240))), [], 'exactly 10 KB is allowed');
       assert.deepEqual(check(file('empty.txt', '')), [], 'an empty file is allowed (no signature)');
