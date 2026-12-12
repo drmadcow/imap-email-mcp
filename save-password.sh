@@ -54,7 +54,7 @@ if [ "$platform" = secret-service ] && ! command -v secret-tool >/dev/null 2>&1;
   exit 1
 fi
 
-# Whether any item has this service name (the one the server reads: it asks by the name alone), and whether one of
+# Whether any item has this service name (since 2.1.1 the server reads only an item with account / application imap-email-mcp), and whether one of
 # this script's own (account / application imap-email-mcp) does. Neither shows a value: security without -w or -g
 # prints only attributes, and secret-tool's output goes to /dev/null.
 any_item() {
@@ -72,7 +72,7 @@ own_item() {
   fi
 }
 
-# Another program's item under this name: the server could read it instead of ours, so leave it and stop.
+# Another program's item under this name: two items under one name are confusing, so leave it and stop.
 if ! own_item && any_item; then
   echo "A credential named \"$name\" already exists and was not made by this script; it was left alone." >&2
   echo "Choose another name." >&2
