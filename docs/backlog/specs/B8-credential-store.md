@@ -101,3 +101,9 @@ README "Keeping your password out of the config" with the scripts; `.env.example
 - N3a `save-password.sh:76`: the macOS half of the foreign-name guard (`security find-generic-password -s`, `-a`) has no test (a `Darwin` stand-in and a stand-in `security` would pin the script's logic).
 - N3b `README.md:165`: "refuse a name another program's credential already uses" omits the limit that an item another program adds after the script saved one is not detected (recorded in step 2's F2 row).
 - `test/credentials.test.js:87-88`: the exit-3 check locks the Windows script's text (the behaviour is pinned by the failures table too); say so in a comment or drop the `indexOf` pair.
+
+#### Leftover nits (fix check 2)
+
+- N-A `README.md:157`: step 2's `IMAP_PASSWORD_CREDENTIAL=imap-email-mcp` form can't carry the names the scripts now escape; point at the printed JSON line.
+- N-B `test/credentials.test.js` (`save-password.ps1` test): its name has no control characters, so the `.ps1`'s JSON escaping (`ConvertTo-Json`) is untested for them.
+- N-C (no change): the new `.sh` constructs (`for ((…))`, `printf -v`, quoted patterns) are all in bash 3.0+, so macOS's `/bin/bash` 3.2 is fine.
