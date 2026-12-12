@@ -121,3 +121,17 @@ checked against the code first.
 | N10 the 100 MiB ceiling doesn't apply to attaching | Fixed: README row, `.env.example`, and the tool description shows the cap that applies |
 | N11 a second name for one file was read before the refusal | Fixed: the file id is checked on the handle before the read. Test: hook sees one read |
 | N12 `refused()` could throw a TypeError | Fixed (`res.error ?? ''`) |
+
+### B10 review (PR #11), step 2 after fix check 1
+
+pi's fix check 1 of `eddd6a7`: all step-2 items closed or recorded; four new findings.
+
+| Finding | Outcome |
+|---|---|
+| New-2 `shownInHtml` matched a substring, so `attachments: []` kept a part "logo" the HTML doesn't show when it shows `cid:logo1` | Defect, fixed: a link is the whole token after `cid:`, URL-decoded (RFC 2392), compared to the Content-ID; the neighbouring case, `cid:pic%40example.com` for the part `pic@example.com`, was dropped before and now stays. Test: prefix, whole and encoded cids |
+
+#### Leftover nits (fix check 1)
+
+- New-1 `server.js` `readAttachments`/`attachedList`: a result's `name` is the name asked for (`OK.TXT`, `AVERYL~1.TXT`) while the part carries the real name; report the real name too.
+- New-3 `server.js` `checkMessageSize`: the bound runs only with files from `outbox/`, so `attachments: []` keeping a shown image skips it (the message is never bigger than the stored draft, as the spec's carve-out allows); say so in the docstring or include kept parts.
+- New-4 `server.js` `readHandle` docstring and the R2 row: only a size change is detected, not a same-length rewrite during the read; say "a file whose size changes".

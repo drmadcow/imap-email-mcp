@@ -3129,6 +3129,19 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(await parts('b10 shown 4'), []);
     });
 
+    it('update_draft: an image stays only when the HTML links its whole Content-ID, URL-decoded', async () => {
+      const img = (cid, name) =>
+        `--RR\r\nContent-Type: image/png\r\nContent-ID: <${cid}>\r\nContent-Disposition: inline; filename="${name}"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n`;
+      const related =
+        'Content-Type: multipart/related; boundary="RR"\r\n\r\n--RR\r\nContent-Type: text/html\r\n\r\n' +
+        `<p><img src="cid:logo1"><img src='cid:pic%40example.com'></p>\r\n` +
+        img('logo', 'prefix.png') + img('logo1', 'logo1.png') + img('pic@example.com', 'pic.png') + '--RR--';
+      await appendRaw(port, L.drafts, 'From: me@example.com\r\nTo: x@example.com\r\nSubject: b10 cids\r\n' + mime('mixed', [related]));
+      const res = await call(mcp, 'update_draft', { uid: await draftUid('b10 cids'), subject: 'b10 cids 2', attachments: [] });
+      assert.deepEqual(res.kept_attachments, [{ filename: 'logo1.png', size: 6 }, { filename: 'pic.png', size: 6 }], JSON.stringify(res));
+      assert.deepEqual((await attachmentsOf((await draft('b10 cids 2')).raw)).map((a) => a.filename).sort(), ['logo1.png', 'pic.png']);
+    });
+
     it('update_draft keeps each stored part with the type and charset it declares, also unnamed, inline, encoded-name and empty ones', async () => {
       const latin = Buffer.from('caf\u00e9', 'latin1');
       const part = (headers, content) => `${headers}\r\nContent-Transfer-Encoding: base64\r\n\r\n${Buffer.from(content).toString('base64')}`;

@@ -1293,10 +1293,23 @@ function keptAttachments(parsed) {
 
 /**
  * Whether a kept attachment is an image the HTML shows (a cid: link to its Content-ID): when update_draft's
- * attachments replace the draft's files, these stay, so the body never points at a part that is gone.
+ * attachments replace the draft's files, these stay, so the body never points at a part that is gone. A link is the
+ * whole token after cid: (up to a quote, space, <, > or bracket), URL-decoded (RFC 2392), so cid:logo1 never keeps a
+ * part "logo" and cid:a%40b shows the part "a@b".
  */
 function shownInHtml(a, html) {
-  return Boolean(a.cid) && typeof html === 'string' && html.toLowerCase().includes(`cid:${a.cid.toLowerCase()}`);
+  if (!a.cid || typeof html !== 'string') return false;
+  const want = a.cid.toLowerCase();
+  for (const [, link] of html.matchAll(/cid:([^\s"'<>()]+)/gi)) {
+    let ref = link;
+    try {
+      ref = decodeURIComponent(link);
+    } catch {
+      // not valid percent-encoding: compared as written
+    }
+    if (ref.toLowerCase() === want) return true;
+  }
+  return false;
 }
 
 /**
