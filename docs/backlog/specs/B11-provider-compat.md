@@ -68,3 +68,10 @@ pi's review of `bfa2e9d`: no defect, eight nits.
 | N6 nothing shows ID goes before the first SELECT (163.com) | Fixed: the ID test's server refuses SELECT and EXAMINE on a connection that hasn't sent ID, as 163.com does, across `list_folders`, `list_emails`, `create_draft` and `list_drafts`; a second test proves that fixture refuses a client that sends no ID |
 | N7 one skip reason for two detection rules | By design: the spec names the string and the tests pin it |
 | N8 the 200 is a bare number | Fixed: `SERVER_ID_NAME_CHARS` |
+
+#### Leftover nits (fix check 1)
+
+- NEW-1 `test/server.test.js:3600`: `requireId` guards SELECT and EXAMINE only, so of the four tools in the N6 row only `list_emails` and `list_drafts` reach it (`list_folders` and `create_draft` send LIST and APPEND); add `requireId('LIST')` or name the two tools.
+- NEW-2 `test/server.test.js:3677-3678`: the 200-character bound is repeated as `repeat(194)`/`repeat(195)`; export `SERVER_ID_NAME_CHARS` (`server.js:2018`) and derive the cases from it.
+- NEW-3 `test/server.test.js:3588`: `requireId` reads `connection.sentId`, which only `recordIds` sets; a fixture without `recordIds` refuses every SELECT. Set the flag in its own plugin or say so in the doc comment.
+- NEW-4 `test/server.test.js:3579`: `idFields(null)` (a NIL ID) throws a TypeError and an odd-length list makes a phantom key; assert an even-length array first.
