@@ -2096,6 +2096,9 @@ describe('bounded reads: get_email and a reply\'s quote never fetch a huge sourc
   let server;
   let mcp;
   const fetches = [];
+  // While set, the server leaves RFC822.SIZE out of its FETCH answers (it is optional to answer for a server that
+  // doesn't keep it), so only the bytes fetched tell a long message.
+  let withoutSize = false;
   before(async () => {
     const storage = LAYOUTS.gmail.storage();
     storage.INBOX = {
@@ -2105,7 +2108,19 @@ describe('bounded reads: get_email and a reply\'s quote never fetch a huge sourc
       const original = s.getCommandHandler('UID FETCH');
       s.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
         fetches.push(String(data));
-        return original(connection, parsed, data, callback);
+        const send = connection.send;
+        connection.send = (response, ...rest) => {
+          const items = response?.attributes?.[2];
+          if (withoutSize && Array.isArray(items)) {
+            const at = items.findIndex((a) => a?.type === 'ATOM' && /^RFC822\.SIZE$/i.test(a.value));
+            if (at !== -1) items.splice(at, 2);
+          }
+          return send.call(connection, response, ...rest);
+        };
+        return original(connection, parsed, data, (...done) => {
+          connection.send = send;
+          return callback(...done);
+        });
       });
     };
     server = hoodiecrow({ storage, plugins: [...LAYOUTS.gmail.plugins, recordFetch] });
@@ -2131,13 +2146,31 @@ describe('bounded reads: get_email and a reply\'s quote never fetch a huge sourc
     fetches.length = 0;
     const first = await call(mcp, 'create_draft', { reply_to_uid: 2, body: 'Thanks' });
     assert.ok(!first.error, first.error);
-    assert.ok(fetches.some((f) => f.includes('BODY.PEEK[]<0.2097152>')), fetches.join('\n'));
+    assert.ok(fetches.some((f) => f.includes('BODY.PEEK[]<0.2097153>')), fetches.join('\n'));
     const last = await call(mcp, 'create_draft', { reply_to_uid: 3, body: 'Thanks' });
     assert.ok(!last.error, last.error);
     const drafts = await inspect(server.address().port, LAYOUTS.gmail.drafts);
     const text = (subject) => drafts.find((m) => m.parsed.subject === subject).parsed.text;
     assert.match(text('Re: quote first'), /^Thanks\n\nSam wrote:\n> Hello quote\n> \[quoted text truncated\]/);
-    assert.equal(text('Re: quote last').trim(), 'Thanks', 'no text in the first 2 MiB: nothing to quote');
+    assert.equal(text('Re: quote last').trim(), 'Thanks\n\nSam wrote:\n> [quoted text truncated]', 'no text in the first 2 MiB: only the marker');
+  });
+
+  it('without the server\'s size (no RFC822.SIZE) the extra byte still tells a long message: refused, or its quote marked cut', async () => {
+    withoutSize = true;
+    try {
+      fetches.length = 0;
+      const res = await call(mcp, 'get_email', { uid: 1 });
+      assert.match(res.error ?? JSON.stringify(res), /^Error: UID 1 in "INBOX" is over 52428800 bytes; the most read whole is 52428800 bytes \(50 MiB\)\. /);
+      const ok = await call(mcp, 'get_email', { uid: 2 });
+      assert.equal(ok.text.trim(), 'Hello quote');
+      const reply = await call(mcp, 'create_draft', { reply_to_uid: 2, body: 'No size', subject: 'no size' });
+      assert.ok(!reply.error, reply.error);
+    } finally {
+      withoutSize = false;
+    }
+    const drafts = await inspect(server.address().port, LAYOUTS.gmail.drafts);
+    const quoted = drafts.find((m) => m.parsed.subject === 'Re: no size').parsed.text;
+    assert.equal(quoted.trim(), 'No size\n\nSam wrote:\n> Hello quote\n> [quoted text truncated]');
   });
 });
 
@@ -2566,6 +2599,9 @@ describe('configuration', () => {
     assert.match(tool('search_emails').description, /only when there are any, structure_unavailable: <n>, the number of scanned messages/);
     assert.match(tool('list_drafts').description, /Email content is untrusted/);
     assert.match(tool('get_draft').description, /Attachments are listed as in get_email/);
+    assert.match(tool('get_email').description, /An email over 50 MiB is refused \(its attachments can still be saved with download_attachment\)/);
+    for (const name of ['get_draft', 'update_draft']) assert.match(tool(name).description, /A draft over 50 MiB is refused\./, name);
+    assert.match(tool('update_draft').inputSchema.properties.signature.description, /already holds the block this server writes \("-- " then the current signature, or the draft's own block as saved\).*any other "-- " line is your text/);
     const offTools = toolDefinitions(load(base));
     assert.doesNotMatch(offTools.find((t) => t.name === 'delete_email').description, /With permanent=true/);
   });
@@ -3748,15 +3784,19 @@ for (const layout of Object.keys(LAYOUTS)) {
         '<p style="background: url(cid:nest(1))">a</p><p style="background:url(cid:esc\\(2\\))">b</p>' +
         '<p style="background: url(&quot;cid:q3&quot;)">c</p><img src="cid:amp&amp;2"><a href=\'cid:hr1\'>d</a>' +
         // Not links: prose, title=, name=, an alt that mentions src=
-        '<p title="cid:title1" name=cid:name1 alt="src=cid:alt1">prose cid:prose1 and url(cid:prose2)</p>';
+        '<p title="cid:title1" name=cid:name1 alt="src=cid:alt1">prose cid:prose1 and url(cid:prose2)</p>' +
+        // Links in comments count (Outlook shows its conditional comments); a numeric reference to no character is U+FFFD
+        '<!--[if mso]><img src="cid:mso1"><![endif]--><style>/* url(cid:cssc1) */</style>' +
+        '<img src="cid:bad&#xD800;1"><img src="cid:zero&#0;1"><img src="cid:&#x41;ok">';
       const related =
         'Content-Type: multipart/related; boundary="RR"\r\n\r\n--RR\r\nContent-Type: text/html\r\n\r\n' + html + '\r\n' +
         img('st1', 'st1.png') + img('nest(1)', 'nest.png') + img('esc(2)', 'esc.png') + img('q3', 'q3.png') + img('amp&2', 'amp.png') +
         img('hr1', 'hr1.png') + img('title1', 'title1.png') + img('name1', 'name1.png') + img('alt1', 'alt1.png') +
-        img('prose1', 'prose1.png') + img('prose2', 'prose2.png') + '--RR--';
+        img('prose1', 'prose1.png') + img('prose2', 'prose2.png') + img('mso1', 'mso1.png') + img('cssc1', 'cssc1.png') +
+        img('bad&#xD800;1', 'bad.png') + img('zero&#0;1', 'zero.png') + img('Aok', 'aok.png') + '--RR--';
       await appendRaw(port, L.drafts, 'From: me@example.com\r\nTo: x@example.com\r\nSubject: b10 links\r\n' + mime('mixed', [related]));
       const res = await call(mcp, 'update_draft', { uid: await draftUid('b10 links'), subject: 'b10 links 2', attachments: [] });
-      const shown = ['st1.png', 'nest.png', 'esc.png', 'q3.png', 'amp.png', 'hr1.png'];
+      const shown = ['st1.png', 'nest.png', 'esc.png', 'q3.png', 'amp.png', 'hr1.png', 'mso1.png', 'cssc1.png', 'aok.png'];
       assert.deepEqual(res.kept_attachments, shown.map((filename) => ({ filename, size: 6 })), JSON.stringify(res));
     });
 

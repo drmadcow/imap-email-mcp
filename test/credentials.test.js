@@ -420,6 +420,10 @@ describe('credential store: a real round-trip through Windows Credential Manager
       const rm = await run([name, '--remove']);
       assert.equal(rm.code, 0, rm.stderr);
       removed = true;
+      // A failure naming it is UTF-8 on standard error too, the same name as in the JSON line.
+      const again = await run([name, '--remove']);
+      assert.equal(again.code, 1, again.stderr);
+      assert.equal(again.stderr.trim(), `No credential named "${name}"; nothing removed.`);
     } finally {
       if (!removed) await powershell(TEST_CRED_SCRIPT, { TEST_CRED_ACTION: 'delete', TEST_CRED_NAME: name });
     }

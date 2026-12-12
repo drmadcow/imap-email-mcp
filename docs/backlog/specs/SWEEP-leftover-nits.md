@@ -127,3 +127,22 @@ D15 `test/server.test.js:1160`, D16 `:3456`, D17 `:4303`; D14 `package.json`, `p
 Not tested on purpose: the D13 timeout case (no SMTP timeout setting; it takes the dropped-connection path).
 
 ## Review
+
+### SWEEP review (PR #14), step 2
+
+pi's first review (`498d1d1`): approve, five nits (N1–N5) and two small ones; the hotfix guarantees, D13 and the
+work list's counts checked and holding. All fixed but one; one finding of our own (R1).
+
+| Finding | Outcome |
+|---|---|
+| N1 `htmlLinks` reads a `cid:` inside an HTML comment | By design, now documented: Outlook shows what its conditional comments (`<!--[if mso]>`) hold, so skipping comments could drop an image Outlook shows; keeping a part is the safe side. The doc comment (`server.js` `htmlLinks`) and README (Attachments, 2.1.0 list) say comments count, HTML and CSS. Pinned: `<!--[if mso]><img src="cid:mso1">` and `/* url(cid:cssc1) */` keep their parts (B10 "a cid: link counts only in src=, href= and CSS url()") |
+| N2 the quote's truncation marker needs the server's `RFC822.SIZE` | Fixed: `replyContext` fetches `MAX_QUOTE_SOURCE_BYTES + 1`, parses the first 2 MiB and marks the quote cut by the size or the extra byte. Next to it: a cut original whose first 2 MiB hold no text now quotes the attribution and the marker instead of nothing (it was silent), and get_email's refusal says "is over 52428800 bytes" when the server gives no size (it said the fetched length as the size). Test: "without the server's size (no RFC822.SIZE)…" (a fixture drops RFC822.SIZE from FETCH answers; red on `498d1d1`), and "a reply's quote reads at most 2 MiB" now expects `<0.2097153>` and the marker for "quote last" |
+| N3 the 50 MiB cap: a literal, and in no description | Fixed: `MAX_READ_MIB` from `MAX_READ_BYTES` in the error; get_email, get_draft and update_draft's descriptions state the cap. Test: the bounds-and-results description test |
+| N4 README's D15 sentence describes new bodies only | Fixed (doc): README Signature says a draft saved unsigned whose text has a `-- ` line counts what follows it as its block. No behaviour change (the outcome never stacks two signatures) |
+| N5 `save-password.ps1` failures naming the credential go to stderr in the console code page | Fixed: `Write-Utf8Line -ToError` writes every stderr line as UTF-8 bytes. Test: `test/credentials.test.js` a second `--remove` prints `No credential named "<name>"; nothing removed.` exactly (non-ASCII case red on `498d1d1`) |
+| `decodeEntities` leaves a reference to no character as written; `decodeCssEscapes` gives U+FFFD | Fixed: U+FFFD for 0, a surrogate or past U+10FFFF, as a browser reads it. Test: `cid:bad&#xD800;1` and `cid:zero&#0;1` no longer keep parts named that way; `cid:&#x41;ok` keeps "Aok" |
+| `removeCreated` maps ENOENT from `fstatSync(fd)` to "gone" | Not changed: wrong in practice. `fstat` of a descriptor the call holds open does not report ENOENT (the descriptor keeps the file), so only `lstat`'s ENOENT, the name being gone, reaches that branch; the case can't be staged |
+| R1 (ours) update_draft's `signature` schema description still gave the pre-D15 rule ("a `-- ` line, or the signature itself") | Fixed: it states D15's block rule. Test: the bounds-and-results description test matches the new wording |
+
+Gate: `npm test` 281/281, 0 skipped (Windows, Node 22.22.3); `npm audit --omit=dev` 0; `node --check` on the changed
+`.js`. The new and changed tests were run against `498d1d1`'s `server.js` and `save-password.ps1`: 6 red.

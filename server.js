@@ -1361,13 +1361,17 @@ function keptAttachments(parsed) {
   });
 }
 
-/** HTML character references in an attribute value decoded: &amp; &quot; &apos; &lt; &gt; and numeric ones. */
+/**
+ * HTML character references in an attribute value decoded: &amp; &quot; &apos; &lt; &gt; and numeric ones. A numeric
+ * one that names no character (0, a surrogate, past U+10FFFF) is U+FFFD, as a browser reads it and as decodeCssEscapes
+ * does.
+ */
 function decodeEntities(value) {
   const named = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>' };
-  return value.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|quot|apos|lt|gt));?/gi, (whole, dec, hex, name) => {
+  return value.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|quot|apos|lt|gt));?/gi, (_, dec, hex, name) => {
     if (name) return named[name.toLowerCase()];
     const cp = dec ? Number(dec) : parseInt(hex, 16);
-    return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : whole;
+    return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : '\ufffd';
   });
 }
 
@@ -1424,6 +1428,8 @@ const HTML_ATTRIBUTE = /(?:^|\s)([a-z][a-z0-9:_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'
  * Every link an HTML body uses for an image or resource: each src= and href= attribute's value, and each url(...) in
  * a style= attribute or a <style> element, with character references decoded in attribute values (cid:amp&amp;2 is
  * cid:amp&2) and CSS escapes in url(). Text between tags (prose) and other attributes (title=, name=) hold no link.
+ * Comments are read as the rest is, on purpose: Outlook shows what its conditional comments (<!--[if mso]>…) hold,
+ * so a tag inside an HTML comment, or a url() inside a CSS comment, still counts (a part is kept, never lost).
  * One pass over the HTML: a start tag runs to the first ">" outside a quoted value, and an unclosed tag or <style>
  * ends the scan.
  */
@@ -1693,6 +1699,8 @@ function addWindow(out, key, w, offset) {
 
 /** The largest message get_email, get_draft and update_draft read: its whole source is held and parsed in memory. */
 const MAX_READ_BYTES = 50 * 1024 * 1024;
+/** MAX_READ_BYTES as the descriptions and errors write it. */
+const MAX_READ_MIB = `${MAX_READ_BYTES / (1024 * 1024)} MiB`;
 
 async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0, htmlOffset = 0, structure = true, keepCidLinks = false }) {
   await client.mailboxOpen(folder, { readOnly: true });
@@ -1703,9 +1711,11 @@ async function readMessage(client, folder, uid, { maxChars, includeHtml, offset 
   const msg = await client.fetchOne(String(uid), query, { uid: true });
   if (!msg || !msg.source) return null;
   if (msg.size > MAX_READ_BYTES || msg.source.length > MAX_READ_BYTES) {
+    // Without the server's size (RFC822.SIZE) only the bytes fetched are known: more than the limit.
+    const size = typeof msg.size === 'number' && msg.size > MAX_READ_BYTES ? `${msg.size} bytes` : `over ${MAX_READ_BYTES} bytes`;
     throw new InputError(
-      `UID ${uid} in "${folder}" is ${Math.max(msg.size ?? 0, msg.source.length)} bytes; the most read whole is ${MAX_READ_BYTES} bytes ` +
-        '(50 MiB). Its attachments can still be saved one at a time with download_attachment.'
+      `UID ${uid} in "${folder}" is ${size}; the most read whole is ${MAX_READ_BYTES} bytes (${MAX_READ_MIB}). ` +
+        'Its attachments can still be saved one at a time with download_attachment.'
     );
   }
   // update_draft keeps the HTML's cid: links (keepCidLinks), so a kept embedded image stays embedded, not a data: URL.
@@ -1971,7 +1981,8 @@ const envelopeAddresses = (list) => (list || []).filter((a) => a.address).map((a
  */
 async function replyContext(client, folder, uid, { quote }) {
   await client.mailboxOpen(folder, { readOnly: true });
-  const query = { uid: true, envelope: true, headers: ['references'], ...(quote ? { size: true, source: { maxLength: MAX_QUOTE_SOURCE_BYTES } } : {}) };
+  // One byte more than is read, so a longer source is known to be cut even when the server gives no size.
+  const query = { uid: true, envelope: true, headers: ['references'], ...(quote ? { size: true, source: { maxLength: MAX_QUOTE_SOURCE_BYTES + 1 } } : {}) };
   const msg = await client.fetchOne(String(uid), query, { uid: true });
   if (!msg) throw new InputError(`No message with UID ${uid} in "${folder}" to reply to`);
   const env = msg.envelope || {};
@@ -1989,9 +2000,9 @@ async function replyContext(client, folder, uid, { quote }) {
     from: from[0],
     // imapflow keeps an unparsable Date header as a string
     date: env.date instanceof Date && !Number.isNaN(env.date.getTime()) ? env.date : undefined,
-    text: quote && msg.source ? (await simpleParser(msg.source)).text || '' : undefined,
-    // Only the start of a longer source was read, so its text may be cut short.
-    textCut: Boolean(quote && msg.size > MAX_QUOTE_SOURCE_BYTES),
+    text: quote && msg.source ? (await simpleParser(msg.source.subarray(0, MAX_QUOTE_SOURCE_BYTES))).text || '' : undefined,
+    // Only the start of a longer source was read (by the server's size, or the extra byte), so its text may be cut short.
+    textCut: Boolean(quote && (msg.size > MAX_QUOTE_SOURCE_BYTES || msg.source?.length > MAX_QUOTE_SOURCE_BYTES)),
   };
 }
 
@@ -2058,17 +2069,18 @@ const escapeHtml = (s) =>
 
 /**
  * The quoted original, as text and (for a reply with HTML) HTML. Untrusted text, copied as data: the original's HTML
- * is never used, only its plain text, escaped. Null when the original has no text.
+ * is never used, only its plain text, escaped. Null when the original has no text, unless its source was cut
+ * (textCut): then the quote is the attribution and the truncation marker, so the cut is never silent.
  */
 function quoteOriginal(reply) {
   let text = (reply.text || '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
-  if (!text) return null;
+  if (!text && reply.textCut !== true) return null;
   const end = codePointCut(text, MAX_QUOTE_CHARS);
   if (end !== -1) text = text.slice(0, end);
   const truncated = end !== -1 || reply.textCut === true;
   const who = oneLine(reply.from?.name) || reply.from?.address || 'the sender';
   const attribution = reply.date ? `On ${dateValue(reply.date)}, ${who} wrote:` : `${who} wrote:`;
-  const lines = text.split('\n');
+  const lines = text ? text.split('\n') : [];
   const marker = '[quoted text truncated]';
   return {
     text: [attribution, ...lines.map((l) => `> ${l}`), ...(truncated ? [`> ${marker}`] : [])].join('\n'),
@@ -2569,6 +2581,7 @@ export function toolDefinitions(config) {
         'when text_truncated is true, call again with offset = text_next_offset. With include_html the HTML is ' +
         'windowed separately (html_offset = html_next_offset), so a call returns up to max_chars of each. ' +
         'text_past_end (or html_past_end) means the offset was at or past the end: the body is text_total_chars long. ' +
+        `An email over ${MAX_READ_MIB} is refused (its attachments can still be saved with download_attachment). ` +
         'Does not mark it as read.' + UNTRUSTED,
       inputSchema: {
         type: 'object',
@@ -2637,7 +2650,8 @@ export function toolDefinitions(config) {
         'Read one draft by UID, including its HTML body. Long bodies come in windows, as in get_email ' +
         '(offset for the text, html_offset for the HTML; *_past_end means the offset was at or past the end). ' +
         'Attachments are listed as in get_email (index; embedded: true for an image shown inside the HTML; without ' +
-        'the server\'s message structure, mailparser\'s list without index or embedded).',
+        'the server\'s message structure, mailparser\'s list without index or embedded). ' +
+        `A draft over ${MAX_READ_MIB} is refused.`,
       inputSchema: {
         type: 'object',
         properties: { uid: uidProp('Draft UID (from list_drafts)'), ...windowProps(config) },
@@ -2654,7 +2668,8 @@ export function toolDefinitions(config) {
     {
       name: 'update_draft',
       description:
-        'Replace a draft. Fields you leave out keep their current values, attachments included. The new version is saved before the old one is removed.' +
+        'Replace a draft. Fields you leave out keep their current values, attachments included. The new version is saved before the old one is removed. ' +
+        `A draft over ${MAX_READ_MIB} is refused.` +
         flaggedHint('updated', 'an old_draft of', quotedKey(OLD_DRAFT_MESSAGES['flagged-deleted']), 'the old draft') +
         partialHint('the new version was saved but the old one is still in Drafts'),
       inputSchema: {
@@ -2665,8 +2680,9 @@ export function toolDefinitions(config) {
           signature: {
             type: 'boolean',
             description:
-              "With a new body or html: append the user's signature (SIGNATURE_FILE) unless that body already has one " +
-              '(a "-- " line, or the signature itself), so it never appears twice. A kept body stays as saved. Default true; false leaves it out.',
+              "With a new body or html: append the user's signature (SIGNATURE_FILE) unless that body already holds the " +
+              'block this server writes ("-- " then the current signature, or the draft\'s own block as saved), so it never ' +
+              'appears twice; any other "-- " line is your text. A kept body stays as saved. Default true; false leaves it out.',
           },
           ...attachmentsProp(
             config,
