@@ -347,6 +347,11 @@ Once configured, use natural language:
 - Verify port 993 is not blocked by firewall
 - A slow server may need a longer `IMAP_CONNECTION_TIMEOUT` (milliseconds)
 
+## What changed in 2.0.1
+
+- **Security:** `body`, `html`, `subject`, `to`, `cc` and `bcc` must be text. Before, an object such as `{ "path": "..." }` passed as `body` made nodemailer read that local file into the draft or the sent email, so a prompt injection could leak any file the server can read. nodemailer's file and URL access is now also turned off for every message the server builds or sends.
+- `search_emails` refuses a `subject`, `from`, `to` or `body` that isn't text, instead of ignoring it and listing every message.
+
 ## What changed in 2.0
 
 - **Breaking:** `send_email` is hidden unless `ALLOW_SEND=true`; `delete_email` moves to Trash instead of purging. Node.js 20+ is required.

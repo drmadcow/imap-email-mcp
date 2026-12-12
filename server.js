@@ -48,7 +48,7 @@ import MailComposer from 'nodemailer/lib/mail-composer';
 import addressparser from 'nodemailer/lib/addressparser';
 import { detectExtension, detectMimeType } from 'nodemailer/lib/mime-funcs/mime-types';
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.0.1';
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
@@ -340,6 +340,17 @@ function optionalString(args, key) {
   return Object.prototype.hasOwnProperty.call(args, key) && args[key] !== null ? args[key] : undefined;
 }
 
+/**
+ * A text argument, or undefined when absent. Anything but a string is refused: nodemailer treats an object such as
+ * { path: "..." } or { href: "..." } as "read this file or URL", so a non-string must never reach a message.
+ */
+function textArg(args, key) {
+  const v = optionalString(args, key);
+  if (v === undefined || typeof v === 'string') return v;
+  const kind = Array.isArray(v) ? 'an array' : typeof v === 'object' ? 'an object' : `a ${typeof v}`;
+  throw new InputError(`${key} must be text, not ${kind}`);
+}
+
 /** An optional boolean argument: true, false, or undefined when not given; anything else is an error. */
 function optionalBool(args, key) {
   const v = optionalString(args, key);
@@ -356,9 +367,8 @@ const MAX_SEARCH_TEXT = 1000;
  * command.
  */
 function searchText(args, key) {
-  const v = optionalString(args, key);
+  const v = textArg(args, key);
   if (v === undefined) return undefined;
-  if (typeof v !== 'string') throw new InputError(`${key} must be text`);
   if (/[\r\n\0]/.test(v)) throw new InputError(`${key} must be one line of text`);
   // A code point is one or two UTF-16 units, so only a string between the cap and twice it needs counting.
   const chars = v.length <= MAX_SEARCH_TEXT ? v.length : v.length > 2 * MAX_SEARCH_TEXT ? Infinity : [...v].length;
@@ -1748,13 +1758,14 @@ async function moveMany(client, uids, source, target) {
 // ---------------------------------------------------------------------------
 
 /**
- * nodemailer's file and URL access off: a message part given as { path } or { href } (a body argument that isn't text,
- * say) is an error, never a file read or a URL fetched. Attachments are always bytes already read.
+ * nodemailer never reads a local file or fetches a URL for any message this server builds or sends: a message part
+ * given as { path } or { href } (a body argument that isn't text, say) is an error, never a file read or a URL
+ * fetched. Attachments are always bytes already read.
  */
-const NO_FILE_ACCESS = { disableFileAccess: true, disableUrlAccess: true };
+const NO_CONTENT_ACCESS = { disableFileAccess: true, disableUrlAccess: true };
 
-async function buildRaw(mail, { keepBcc }) {
-  const node = new MailComposer({ ...mail, ...NO_FILE_ACCESS }).compile();
+export async function buildRaw(mail, { keepBcc }) {
+  const node = new MailComposer({ ...mail, ...NO_CONTENT_ACCESS }).compile();
   node.keepBcc = keepBcc;
   return node.build();
 }
@@ -1965,13 +1976,6 @@ function reSubject(subject) {
   return /^re:/i.test(s) ? s : `Re: ${s}`;
 }
 
-/** body or html: text, or undefined when not given. Anything else (nodemailer would read { path } as a file) is an error. */
-function bodyArg(args, key) {
-  const v = optionalString(args, key);
-  if (v !== undefined && typeof v !== 'string') throw new InputError(`${key} must be text`);
-  return v;
-}
-
 /** The files read from outbox/ attached to `mail` (none when not given). */
 function attachFiles(mail, files) {
   if (files?.length) mail.attachments = files.map((f) => f.attachment);
@@ -1980,33 +1984,33 @@ function attachFiles(mail, files) {
 
 /** Build the nodemailer message object from tool args (plus optional reply context). */
 function mailFromArgs(config, args, reply, { replyAll }) {
-  let to = oneLine(optionalString(args, 'to'));
-  let cc = oneLine(optionalString(args, 'cc'));
+  let to = oneLine(textArg(args, 'to'));
+  let cc = oneLine(textArg(args, 'cc'));
   if (reply) ({ to, cc } = replyRecipients(config, reply, { replyAll, to, cc }));
   if (!to || (Array.isArray(to) && !to.length)) {
     throw new InputError('to is required (or give reply_to_uid to reply to the sender)');
   }
-  let subject = oneLine(optionalString(args, 'subject'));
+  let subject = oneLine(textArg(args, 'subject'));
   if (reply) subject = reSubject(subject ?? reply.subject);
   if (subject === undefined) throw new InputError('subject is required');
   // Body, then the signature, then (for a reply) the quote.
   const signature = signatureOption(args) ? composeSignature(config) : null;
   const { text, html } = withQuote(
-    withSignature({ text: bodyArg(args, 'body') ?? '', html: bodyArg(args, 'html') }, signature),
+    withSignature({ text: textArg(args, 'body') ?? '', html: textArg(args, 'html') }, signature),
     reply && reply.text !== undefined ? quoteOriginal(reply) : null
   );
   return {
     from: config.from,
     to,
     cc,
-    bcc: oneLine(optionalString(args, 'bcc')),
+    bcc: oneLine(textArg(args, 'bcc')),
     subject,
     text,
     html,
     inReplyTo: reply?.inReplyTo,
     references: reply?.references,
     date: new Date(),
-    ...NO_FILE_ACCESS,
+    ...NO_CONTENT_ACCESS,
   };
 }
 
@@ -2059,7 +2063,7 @@ function smtpTransport(config) {
     auth: { user: config.smtp.user, pass: config.smtp.pass },
     tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
     // Every message's parts are bytes or text: nothing is read from a path or fetched from a URL.
-    ...NO_FILE_ACCESS,
+    ...NO_CONTENT_ACCESS,
   });
 }
 
@@ -2091,6 +2095,16 @@ async function smtpSend(config, transporter, mail) {
         ? `The SMTP server did not offer STARTTLS, so neither the password nor the message was sent. ${SMTP_TLS_ADVICE}`
         : `STARTTLS with the SMTP server failed (${err.message}), so neither the password nor the message was sent. ${SMTP_TLS_ADVICE}`
     );
+  }
+}
+
+/** Send `mail` over SMTP (smtpTransport, smtpSend) with file and URL access off, on the transport and on the message. */
+export async function sendMessage(config, mail) {
+  const transporter = smtpTransport(config);
+  try {
+    return await smtpSend(config, transporter, { ...mail, ...NO_CONTENT_ACCESS });
+  } finally {
+    transporter.close();
   }
 }
 
@@ -2769,8 +2783,8 @@ export const handlers = {
 
   async update_draft(config, args) {
     const uid = parseUid(args.uid);
-    const newBody = bodyArg(args, 'body') !== undefined;
-    const newHtml = bodyArg(args, 'html') !== undefined;
+    const newBody = textArg(args, 'body') !== undefined;
+    const newHtml = textArg(args, 'html') !== undefined;
     // Given: these files replace the draft's attachments ([] removes them), read once, now. Not given: kept as stored.
     const files = outboxAttachments(config, args);
     // Only a new body or html gets the signature; a kept body is kept as stored.
@@ -2780,9 +2794,9 @@ export const handlers = {
       const old = await readMessage(client, folder, uid, { maxChars: Infinity, includeHtml: true, structure: false, keepCidLinks: true });
       if (!old) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
       const p = old._raw;
-      const pick = (key, current) => (optionalString(args, key) !== undefined ? args[key] : current);
+      const pick = (key, current) => textArg(args, key) ?? current;
       // Kept recipients pass through as parsed address objects, so names are not re-quoted.
-      const addr = (key) => (optionalString(args, key) !== undefined ? oneLine(args[key]) : p[key]?.value);
+      const addr = (key) => oneLine(textArg(args, key)) ?? p[key]?.value;
       const mail = {
         from: config.from,
         to: addr('to'),
@@ -2794,7 +2808,7 @@ export const handlers = {
         inReplyTo: p.inReplyTo,
         references: extractMessageIds(p.references).join(' ') || undefined,
         date: new Date(),
-        ...NO_FILE_ACCESS,
+        ...NO_CONTENT_ACCESS,
       };
       if (signature) {
         // A body that already has a signature (say, the draft's own body, edited, even if the file changed since) doesn't get a second one.
@@ -2986,13 +3000,7 @@ export const handlers = {
     attachFiles(mail, files);
     if (files?.length) checkMessageSize(await buildRaw(mail, { keepBcc: false }), files);
 
-    const transporter = smtpTransport(config);
-    let info;
-    try {
-      info = await smtpSend(config, transporter, mail);
-    } finally {
-      transporter.close();
-    }
+    const info = await sendMessage(config, mail);
 
     // No IMAP connection yet: decide on the settings alone, then again on the connection that would write the copy.
     let sentCopy = sentCopySkipped(config);
@@ -3055,13 +3063,7 @@ export const handlers = {
         if (!to.length) throw new InputError(`Draft UID ${uid} has no recipients (To, Cc or Bcc); nothing was sent`);
 
         const date = new Date();
-        const transporter = smtpTransport(config);
-        let info;
-        try {
-          info = await smtpSend(config, transporter, { raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to }, ...NO_FILE_ACCESS });
-        } finally {
-          transporter.close();
-        }
+        const info = await sendMessage(config, { raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to } });
 
         // Sent. Nothing below throws: a failure is reported next to sent: true, so it never reads as "try again".
         // partial comes from these states, never from the wording of the messages.
