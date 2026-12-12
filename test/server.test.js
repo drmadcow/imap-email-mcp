@@ -6,7 +6,8 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +16,7 @@ import { simpleParser } from 'mailparser';
 import { SMTPServer } from 'smtp-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createServer, loadConfig, sentCopySkipped } from '../server.js';
+import { createServer, loadConfig, sentCopySkipped, buildRaw, sendMessage, SERVER_ID_NAME_CHARS, VERSION } from '../server.js';
 
 const require = createRequire(import.meta.url);
 const hoodiecrow = require('hoodiecrow-imap');
@@ -165,11 +166,12 @@ async function startImap(layout, extraPlugins = []) {
 }
 
 /**
- * A capturing SMTP server. rejectData refuses every message at DATA; onMessage runs before a message is accepted.
+ * A capturing SMTP server. rejectData refuses every message at DATA; rejectRcpt lists addresses refused at RCPT TO
+ * (550); onMessage runs before a message is accepted.
  * starttls offers STARTTLS and secure starts in TLS (both with smtp-server's built-in certificate); auths records each
  * AUTH and whether the connection was encrypted then.
  */
-async function startSmtp({ rejectData = false, onMessage, starttls = false, secure = false } = {}) {
+async function startSmtp({ rejectData = false, rejectRcpt = [], onMessage, starttls = false, secure = false } = {}) {
   const received = [];
   const auths = [];
   const server = new SMTPServer({
@@ -181,6 +183,10 @@ async function startSmtp({ rejectData = false, onMessage, starttls = false, secu
     onAuth(auth, session, cb) {
       auths.push({ user: auth.username, secure: session.secure });
       cb(null, { user: auth.username });
+    },
+    onRcptTo(address, session, cb) {
+      if (rejectRcpt.includes(address.address)) return cb(Object.assign(new Error('No such user'), { responseCode: 550 }));
+      cb();
     },
     onData(stream, session, cb) {
       const chunks = [];
@@ -195,6 +201,51 @@ async function startSmtp({ rejectData = false, onMessage, starttls = false, secu
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return { server, received, auths, port: server.server.address().port };
+}
+
+/**
+ * A bare SMTP server for the failures smtp-server can't stage: 'drop-after-data' reads the whole message (through the
+ * final ".") and drops the connection without a reply; 'drop-before-data' drops it on DATA; 'refuse-rcpt' answers
+ * RCPT TO with 550. `messages` counts the whole messages that arrived.
+ */
+async function startFailingSmtp(fail) {
+  const state = { messages: 0, commands: [] };
+  const server = createNetServer((socket) => {
+    let buf = '';
+    let inData = false;
+    socket.on('error', () => {});
+    socket.write('220 test ESMTP\r\n');
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('latin1');
+      for (;;) {
+        if (inData) {
+          const end = buf.indexOf('\r\n.\r\n');
+          if (end === -1) return;
+          buf = buf.slice(end + 5);
+          inData = false;
+          state.messages++;
+          if (fail === 'drop-after-data') return void socket.destroy();
+          socket.write('250 OK\r\n');
+          continue;
+        }
+        const i = buf.indexOf('\r\n');
+        if (i === -1) return;
+        const verb = buf.slice(0, i).split(' ')[0].toUpperCase();
+        buf = buf.slice(i + 2);
+        state.commands.push(verb);
+        if (verb === 'EHLO' || verb === 'HELO') socket.write('250 test\r\n');
+        else if (verb === 'RCPT') socket.write(fail === 'refuse-rcpt' ? '550 No such user\r\n' : '250 OK\r\n');
+        else if (verb === 'DATA') {
+          if (fail === 'drop-before-data') return void socket.destroy();
+          inData = true;
+          socket.write('354 Go ahead\r\n');
+        } else if (verb === 'QUIT') return void socket.end('221 Bye\r\n');
+        else socket.write('250 OK\r\n');
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { server, state, port: server.address().port };
 }
 
 async function connectMcp(env) {
@@ -216,20 +267,36 @@ async function call(client, name, args = {}) {
   }
 }
 
+/** `s` as a literal inside a RegExp: every character RegExp treats specially is escaped. */
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/** `s` cut after 80 grapheme clusters (an emoji or an accented letter is never split), "..." marking a cut. */
+function cut80(s) {
+  let n = 0;
+  // The segments are found as the loop asks for them, so a long string is never split whole.
+  for (const { index } of GRAPHEMES.segment(s)) {
+    if (n++ === 80) return `${s.slice(0, index)}...`;
+  }
+  return s;
+}
+
 /**
- * An argument as a failure message shows it: a string JSON-quoted and cut at 80 code points (before escaping);
- * a number, bigint, boolean or undefined as itself; null, arrays, objects, functions and symbols only by kind, since
- * those can carry a user toString that would throw while the message is built.
+ * An argument as a failure message shows it: a string JSON-quoted and a number or bigint as written (`-0` as -0, a
+ * bigint with its n), each cut at 80 grapheme clusters before escaping; a boolean or undefined as itself. null,
+ * arrays, objects, functions and symbols are shown only by kind: an object or function could carry a user toString
+ * that throws while the message is built, and a symbol can't be put in a template string. String(v) is reached only
+ * for undefined, number, bigint and boolean.
  */
 function showArg(v) {
-  if (typeof v === 'string') {
-    const chars = [...v];
-    return JSON.stringify(chars.length > 80 ? `${chars.slice(0, 80).join('')}...` : v);
-  }
+  if (typeof v === 'string') return JSON.stringify(cut80(v));
   if (v === null) return '<null>';
   if (Array.isArray(v)) return '<array>';
   if (typeof v === 'object' || typeof v === 'function' || typeof v === 'symbol') return `<${typeof v}>`;
-  return typeof v === 'bigint' ? `${v}n` : String(v);
+  if (typeof v === 'bigint') return `${cut80(String(v))}n`;
+  if (typeof v === 'number') return cut80(Object.is(v, -0) ? '-0' : String(v));
+  return String(v);
 }
 
 /**
@@ -243,7 +310,7 @@ async function assertQuotesValue(mcp, tool, field, value) {
   const found = (await mcp.listTools()).tools.find((t) => t.name === tool);
   assert.ok(found, `${tool} must be in the tool list`);
   assert.ok(typeof field === 'string' && typeof value === 'string', `${tool}: field and value must be strings, got field ${showArg(field)} and value ${showArg(value)}`);
-  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escaped = escapeRegExp(field);
   const hits = [...found.description.matchAll(new RegExp(`${escaped} of "([^"]+)"`, 'g'))];
   assert.equal(hits.length, 1, `${tool}'s description must quote the flagged ${field} exactly once; found ${hits.length}: ${JSON.stringify(hits.map((m) => m[1]))}`);
   const key = hits[0][1];
@@ -368,6 +435,17 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(subjects, ['Message 29', 'Message 27', 'Message 25', 'Message 23', 'Message 21']);
     });
 
+    it('unseen_only must be true or false: the text "false" is refused, not read as true', async () => {
+      for (const tool of ['list_emails', 'search_emails']) {
+        const res = await call(mcp, tool, { unseen_only: 'false' });
+        assert.equal(res.error, 'Error: unseen_only must be true or false', tool);
+        const all = await call(mcp, tool, { unseen_only: false, limit: 100 });
+        assert.ok(all.messages.some((m) => m.seen === true), `${tool}: unseen_only: false lists read mail too`);
+        const unread = await call(mcp, tool, { unseen_only: true, limit: 100 });
+        assert.ok(unread.messages.length && unread.messages.every((m) => m.seen === false), `${tool}: unseen_only: true lists only unread mail`);
+      }
+    });
+
     it('list_emails takes before_date too', async () => {
       const res = await call(mcp, 'list_emails', { since_date: '2026-01-10', before_date: '2026-01-13' });
       assert.deepEqual(res.messages.map((m) => m.subject), ['Message 12', 'Message 11', 'Message 10']);
@@ -447,6 +525,20 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(res.messages.map((m) => m.uid), [12]);
     });
 
+    it('search_emails refuses a criterion that is not text instead of listing everything', async () => {
+      for (const [key, value, kind] of [
+        ['subject', { path: '/etc/passwd' }, 'an object'],
+        ['from', 12, 'a number'],
+        ['to', ['a'], 'an array'],
+        ['body', false, 'a boolean'],
+      ]) {
+        const res = await call(mcp, 'search_emails', { [key]: value });
+        assert.match(res.error ?? '', new RegExp(`${key} must be text, not ${kind}`), `search_emails refuses ${key}`);
+      }
+      const blank = await call(mcp, 'search_emails', { subject: '  ', from: 'sender12' });
+      assert.deepEqual(blank.messages.map((m) => m.uid), [12], 'a blank criterion is still ignored');
+    });
+
     it('create_draft saves to the real Drafts folder and blocks header injection', async () => {
       const res = await call(mcp, 'create_draft', {
         to: 'friend@example.com',
@@ -463,6 +555,60 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.ok(!/^Bcc: evil/im.test(d.raw), 'no injected header');
       assert.match(d.raw, /^Subject: =\?UTF-8\?/m, 'non-ASCII subject is encoded');
       assert.ok(d.flags.includes('\\Draft'));
+    });
+
+    it('refuses a non-text body or html, so no local file or URL can be read into a message', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'imap-mcp-secret-'));
+      const secretFile = join(dir, 'secret.txt');
+      const secret = `SECRET-${Math.random().toString(36).slice(2)}`;
+      writeFileSync(secretFile, secret);
+      const smtp = await startSmtp();
+      const client = await connectMcp(
+        envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
+      );
+      try {
+        const fileArg = { path: secretFile };
+        const draft = await call(client, 'create_draft', { to: 'x@example.com', subject: 'leak', body: fileArg });
+        assert.match(draft.error, /body must be text, not an object/);
+        const viaHtml = await call(client, 'create_draft', { to: 'x@example.com', subject: 'leak', html: { href: 'http://127.0.0.1:9/' } });
+        assert.match(viaHtml.error, /html must be text, not an object/);
+        const sent = await call(client, 'send_email', { to: 'x@example.com', subject: 'leak', body: fileArg });
+        assert.match(sent.error, /body must be text, not an object/);
+        const sentHtml = await call(client, 'send_email', { to: 'x@example.com', subject: 'leak', html: fileArg });
+        assert.match(sentHtml.error, /html must be text, not an object/);
+        const sentCc = await call(client, 'send_email', { to: 'x@example.com', cc: ['y@example.com'], subject: 'leak', body: 'b' });
+        assert.match(sentCc.error, /cc must be text, not an array/);
+        const sentReply = await call(client, 'send_email', { reply_to_uid: 3, body: fileArg });
+        assert.match(sentReply.error, /body must be text, not an object/);
+        assert.equal(smtp.received.length, 0, 'nothing reached the SMTP server');
+        for (const [key, value, kind] of [
+          ['to', { address: 'x@example.com' }, 'an object'],
+          ['cc', 7, 'a number'],
+          ['bcc', true, 'a boolean'],
+          ['subject', fileArg, 'an object'],
+          ['body', 42, 'a number'],
+        ]) {
+          const res = await call(client, 'create_draft', { to: 'x@example.com', subject: 's', body: 'b', [key]: value });
+          assert.match(res.error ?? '', new RegExp(`${key} must be text, not ${kind}`), `create_draft refuses ${key}`);
+        }
+        const reply = await call(client, 'create_draft', { reply_to_uid: 3, html: fileArg });
+        assert.match(reply.error, /html must be text, not an object/);
+        await call(client, 'create_draft', { to: 'x@example.com', subject: 'to update', body: 'plain' });
+        const uid = (await call(client, 'list_drafts')).messages.find((m) => m.subject === 'to update').uid;
+        for (const key of ['html', 'body', 'subject', 'to', 'cc', 'bcc']) {
+          const updated = await call(client, 'update_draft', { uid, [key]: fileArg });
+          assert.match(updated.error ?? '', new RegExp(`${key} must be text, not an object`), `update_draft refuses ${key}`);
+        }
+        const drafts = await inspect(port, L.drafts);
+        assert.ok(!drafts.some((m) => m.raw.includes(secret)), 'the secret never reached Drafts');
+        const kept = drafts.filter((m) => m.parsed.subject === 'to update');
+        assert.equal(kept.length, 1, 'the refused updates left one draft');
+        assert.equal(kept[0].parsed.text.trim(), 'plain', 'the refused updates left the draft as it was');
+      } finally {
+        await client.close();
+        await new Promise((resolve) => smtp.server.close(resolve));
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it('create_draft as a reply threads correctly', async () => {
@@ -513,9 +659,17 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.deepEqual(addresses(fallback.parsed.to), ['dave@example.com'], 'an empty To takes the first Cc');
         assert.deepEqual(addresses(fallback.parsed.cc), ['erin@example.com']);
 
-        for (const args of [{ reply_all: true }, {}]) {
-          assert.match((await reply(7, { ...args, subject: 'nobody' })).error, /No one to reply to: every address .* is your own/);
+        for (const [args, fields] of [[{ reply_all: true }, 'Reply-To/From, To and Cc'], [{}, 'Reply-To/From']]) {
+          assert.equal(
+            (await reply(7, { ...args, subject: 'nobody' })).error,
+            `Error: No one to reply to: every address in the original's ${fields} is your own (EMAIL_FROM, SMTP_USER or IMAP_USER). Give to.`
+          );
         }
+        assert.equal(
+          (await reply(3, { reply_all: true, subject: 'nobody' })).error,
+          'Error: No one to reply to: the original has no address in its Reply-To/From, To and Cc. Give to.',
+          'with reply_all the message names the fields it read'
+        );
         assert.equal(await saved('nobody'), undefined, 'nothing saved');
       });
 
@@ -563,9 +717,16 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.equal((await saved('unquoted')).parsed.text.trim(), 'Just this');
 
         assert.match((await reply(4, { subject: 'bad', reply_all: 'yes' })).error, /reply_all must be true or false/);
-        for (const key of ['reply_all', 'quote_original']) {
-          const res = await call(client, 'create_draft', { to: 'a@example.com', subject: 'not a reply', [key]: false });
-          assert.match(res.error, new RegExp(`${key} is used only with reply_to_uid`));
+        const sender = await connectMcp(envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: '9', SMTP_SECURE: 'false' }));
+        try {
+          for (const [c, tool] of [[client, 'create_draft'], [sender, 'send_email']]) {
+            for (const key of ['reply_all', 'quote_original']) {
+              const res = await call(c, tool, { to: 'a@example.com', subject: 'not a reply', [key]: false });
+              assert.equal(res.error, `Error: ${key} is used only with reply_to_uid`, tool);
+            }
+          }
+        } finally {
+          await sender.close();
         }
       });
 
@@ -996,6 +1157,51 @@ for (const layout of Object.keys(LAYOUTS)) {
         }
       });
 
+      it('update_draft (D15): only this server\'s own signature block counts, not a body\'s own "-- " divider', async () => {
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig d15', body: 'A', html: '<p>A</p>', signature: false });
+        // A new body with its own divider, and HTML with its own <br>-- <br>: neither is a signature, both are signed.
+        await call(client, 'update_draft', {
+          uid: (await draft('sig d15')).uid,
+          body: 'Notes\n-- \nnot a signature',
+          html: '<p>Notes</p><br>-- <br>not a signature',
+        });
+        let d = await draft('sig d15');
+        assert.equal(text(d), 'Notes\n-- \nnot a signature\n\n-- \nDaryl Q\n<b>WebSpider</b> & co', 'the text divider is not a signature');
+        assert.equal(
+          d.parsed.html,
+          '<p>Notes</p><br>-- <br>not a signature<br><br>-- <br>Daryl Q<br>&lt;b&gt;WebSpider&lt;/b&gt; &amp; co',
+          'the HTML divider is not a signature'
+        );
+        // The signature's lines without the "-- " line are not the block either.
+        await call(client, 'update_draft', { uid: d.uid, body: 'B\n\nDaryl Q\n<b>WebSpider</b> & co', html: '<p>B</p>' });
+        d = await draft('sig d15');
+        assert.equal(text(d), 'B\n\nDaryl Q\n<b>WebSpider</b> & co\n\n-- \nDaryl Q\n<b>WebSpider</b> & co');
+        // The block with the current signature counts (CRLF too), and so does the stored draft's own block after the
+        // file changed, also in a reply, where the block runs on through the quote.
+        await call(client, 'update_draft', { uid: d.uid, body: 'C\r\n\r\n-- \r\nDaryl Q\r\n<b>WebSpider</b> & co\r\n', html: '<p>C</p>' });
+        d = await draft('sig d15');
+        assert.equal(text(d), 'C\n\n-- \nDaryl Q\n<b>WebSpider</b> & co', 'the current block counts with CRLF');
+        await call(client, 'create_draft', { reply_to_uid: 4, reply_to_folder: L.odd, subject: 'sig d15 reply', body: 'R', html: '<p>R</p>' });
+        const saved = await call(client, 'get_draft', { uid: (await draft('Re: sig d15 reply')).uid });
+        writeFileSync(sigFile, 'Brand New\n');
+        try {
+          await call(client, 'update_draft', {
+            uid: (await draft('Re: sig d15 reply')).uid,
+            body: saved.text.replace('R', 'R2'),
+            html: saved.html.replace('<p>R</p>', '<p>R2</p>'),
+          });
+          const r = await draft('Re: sig d15 reply');
+          assert.equal((text(r).match(/^-- $/gm) || []).length, 1, 'the reply keeps its one signature');
+          assert.ok(text(r).startsWith('R2\n\n-- \nDaryl Q\n'), text(r));
+          assert.ok(!text(r).includes('Brand New') && !r.parsed.html.includes('Brand New'), 'no second signature in a reply');
+          // The same edited body with the stored block cut short is a new body: it is signed.
+          await call(client, 'update_draft', { uid: r.uid, body: 'R3\n\n-- \nDaryl Q' });
+          assert.equal(text(await draft('Re: sig d15 reply')), 'R3\n\n-- \nDaryl Q\n\n-- \nBrand New');
+        } finally {
+          writeFileSync(sigFile, SIG);
+        }
+      });
+
       it('a reply is body, signature, then the quote', async () => {
         await call(client, 'create_draft', { reply_to_uid: 4, reply_to_folder: L.odd, subject: 'sig reply', body: 'Thanks', html: '<p>Thanks</p>' });
         const d = await draft('Re: sig reply');
@@ -1276,6 +1482,7 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.deepEqual(res.messages, [], 'UIDs 11, 10 and 9 have none');
         assert.equal(res.scanned, 3);
         assert.equal(res.scan_limit_reached, true);
+        assert.equal(res.structure_unavailable, undefined, 'the server gave every structure');
         const found = await call(capped, 'search_emails', { has_attachment: false, limit: 2 });
         assert.deepEqual(found.messages.map((m) => m.uid), [11, 10]);
         assert.equal(found.scan_limit_reached, undefined, 'limit was reached first');
@@ -1287,6 +1494,26 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.ok(every.folders_not_scanned.includes(archive) && every.folders_not_scanned.includes(drafts), every.folders_not_scanned.join(', '));
       } finally {
         await capped.close();
+      }
+    });
+
+    it('search_emails: a folder whose matches use up the scan cap exactly leaves the next folders not scanned, and says so', async () => {
+      // INBOX has 11 matches: a cap of 11 is spent with nothing left over, so the check stops between folders.
+      const server = createServer({ ...loadConfig(envFor(port)), attachmentScanLimit: 11 });
+      const exact = new Client({ name: 'test', version: '1.0.0' });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(a), exact.connect(b)]);
+      try {
+        const inbox = await call(exact, 'search_emails', { has_attachment: true });
+        assert.deepEqual([inbox.scanned, inbox.scan_limit_reached], [11, undefined], 'one folder: every match was checked');
+        const every = await call(exact, 'search_emails', { has_attachment: true, all_folders: true });
+        assert.equal(every.scanned, 11);
+        assert.equal(every.scan_limit_reached, true, 'the folders after INBOX were never checked');
+        assert.deepEqual(every.folders_searched, ['INBOX']);
+        assert.ok(every.folders_not_scanned.includes(archive), JSON.stringify(every.folders_not_scanned));
+        assert.deepEqual(every.messages.map((m) => m.uid), [5, 4, 3, 1]);
+      } finally {
+        await exact.close();
       }
     });
 
@@ -1317,7 +1544,7 @@ for (const layout of Object.keys(LAYOUTS)) {
         'Drafts is searched too'
       );
       assert.equal(files.scanned, 15, 'INBOX 11, Archive 3 and Drafts 1');
-      assert.equal(files.structure_unavailable, undefined);
+      assert.equal(files.structure_unavailable, undefined, 'the server gave every structure');
       assert.ok((await inspect(port, archive)).every((msg) => !msg.flags.includes('\\Seen')), 'nothing marked read');
     });
   });
@@ -1491,7 +1718,7 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(tool('move_email').inputSchema.required, ['target_folder']);
       assert.match(tool('move_email').description, /partial: true there means the UIDs in partial_uids were copied but are still in the source folder: do not retry those/);
       assert.match(tool('move_email').description, /not_attempted lists the UIDs left untouched because the connection was lost/);
-      assert.match(tool('move_email').description, /"its state is unknown" where the connection was lost during it \(it may have been copied or moved: check both folders before retrying that one\)/);
+      assert.match(tool('move_email').description, /"its state is unknown" where the connection was lost during it \("The connection was lost while moving UID <uid> to "<folder>" \(its state is unknown: check both folders before retrying\)": it may have been copied or moved\)/);
       assert.doesNotMatch(tool('move_email').description, /failed gives the reason for each UID the server refused \(nothing changed/);
       assert.match(tool('mark_email').description, /not_updated \(the server refused a change for those, or the connection was lost during it; the other change may have been made; marking them again is safe\) and not_attempted/);
       assert.match(tool('mark_email').description, /flags_added and flags_removed are the changes asked for, made on the updated UIDs/);
@@ -1585,6 +1812,50 @@ describe('listing and all_folders on awkward accounts', () => {
         assert.equal(scan.scanned, 11);
         assert.equal(scan.structure_unavailable, 11, `has_attachment: ${want} says why nothing was found`);
       }
+    });
+  });
+
+  it('some messages without a structure: they are counted in structure_unavailable, the rest are judged and listed', async () => {
+    // The server leaves BODYSTRUCTURE out of its FETCH answer for UIDs 4 (an attachment) and 2 (none) only.
+    const withoutStructure = (uids) => (server) => {
+      const original = server.getCommandHandler('UID FETCH');
+      server.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
+        const send = connection.send;
+        connection.send = (response, command, p, d, message) => {
+          const items = response?.attributes?.[2];
+          if (Array.isArray(items) && uids.includes(message?.uid)) {
+            const at = items.findIndex(isStructure);
+            if (at !== -1) items.splice(at, 2);
+          }
+          return send.call(connection, response, command, p, d, message);
+        };
+        return original(connection, parsed, data, (...rest) => {
+          connection.send = send;
+          return callback(...rest);
+        });
+      });
+    };
+    await withServer([withoutStructure([4, 2])], async (mcp) => {
+      const yes = await call(mcp, 'search_emails', { has_attachment: true, limit: 100 });
+      assert.deepEqual(yes.messages.map((m) => m.uid), [5, 3, 1], 'UID 4 can not be judged: not listed');
+      assert.deepEqual([yes.scanned, yes.structure_unavailable], [11, 2]);
+      const no = await call(mcp, 'search_emails', { has_attachment: false, limit: 100 });
+      assert.deepEqual(no.messages.map((m) => m.uid), [11, 10, 9, 8, 7, 6], 'UID 2 can not be judged either');
+      assert.equal(no.structure_unavailable, 2);
+      const listed = await call(mcp, 'list_emails', { limit: 100 });
+      assert.deepEqual(listed.messages.filter((m) => !('has_attachments' in m)).map((m) => m.uid), [4, 2]);
+    });
+  });
+
+  it('a message expunged between the SEARCH and the scan is not counted as scanned', async () => {
+    // UID 7 matches the SEARCH but is gone from every FETCH answer, as when another client expunges it meanwhile.
+    const gone = (server) => {
+      server.fetchFilters.push((connection, message) => message.uid !== 7);
+    };
+    await withServer([gone], async (mcp) => {
+      const res = await call(mcp, 'search_emails', { has_attachment: false, limit: 100 });
+      assert.equal(res.scanned, 10, 'the 11 SEARCH matches less the one gone');
+      assert.ok(!res.messages.some((m) => m.uid === 7));
     });
   });
 
@@ -1700,6 +1971,20 @@ describe('send_draft after the send', () => {
     });
   });
 
+  it('a draft only flagged \\Deleted is not partial on its own, but is when the Sent copy failed too', async () => {
+    const flagged = 'flagged \\Deleted, not removed (your mail client will purge it)';
+    await run([refuse('UID EXPUNGE')], (res, left) => {
+      assert.equal(res.partial, undefined, 'sent, and the draft flagged: nothing to report');
+      assert.equal(res.draft, flagged);
+      assert.ok(left?.flags.includes('\\Deleted'));
+    });
+    await run([refuse('UID EXPUNGE'), refuse('APPEND', (data) => /Sent Mail/.test(data))], (res) => {
+      assert.equal(res.partial, true, 'the failed Sent copy makes it partial, flagged draft or not');
+      assert.match(res.sent_copy, /^failed: /);
+      assert.equal(res.draft, flagged);
+    });
+  });
+
   it('reports a draft the server would not flag as partial, "do not retry"', async () => {
     await run([refuse('UID STORE', (data) => /\\Deleted/i.test(data))], (res, left) => {
       assert.equal(res.partial, true);
@@ -1718,6 +2003,264 @@ describe('send_draft after the send', () => {
       assert.match(res.draft, /^not removed: the UIDVALIDITY of ".*" changed.*do not retry/);
       assert.ok(left && !left.flags.includes('\\Deleted'), 'nothing flagged under the new UIDVALIDITY');
     }, { mutate });
+  });
+});
+
+describe('test helpers', () => {
+  it('showArg cuts strings, numbers and bigints at 80 grapheme clusters and shows -0', () => {
+    assert.equal(showArg('a'.repeat(80)), JSON.stringify('a'.repeat(80)));
+    assert.equal(showArg('a'.repeat(81)), JSON.stringify(`${'a'.repeat(80)}...`));
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'; // one grapheme cluster, five code points
+    assert.equal(showArg(family.repeat(81)), JSON.stringify(`${family.repeat(80)}...`), 'a ZWJ emoji is never split');
+    assert.equal(showArg('e\u0301'.repeat(81)), JSON.stringify(`${'e\u0301'.repeat(80)}...`), 'nor a combining accent');
+    assert.equal(showArg(10n ** 100n), `${'1'}${'0'.repeat(79)}...n`);
+    assert.equal(showArg(12n), '12n');
+    assert.equal(showArg(-0), '-0');
+    assert.equal(showArg(1e21), '1e+21');
+    assert.equal(showArg(undefined), 'undefined');
+    assert.equal(showArg(null), '<null>');
+    assert.equal(showArg(Symbol('s')), '<symbol>');
+    assert.equal(showArg({ toString() { throw new Error('no'); } }), '<object>');
+    assert.equal(showArg('x'.repeat(1e6)).length, 85, 'a long string is cut, not spread whole');
+  });
+});
+
+describe('version', () => {
+  it('VERSION matches package.json', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.equal(VERSION, pkg.version);
+  });
+});
+
+describe('nodemailer content access', () => {
+  it('buildRaw never reads a local file or fetches a URL, even when handed one', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imap-mcp-secret-'));
+    const secretFile = join(dir, 'secret.txt');
+    writeFileSync(secretFile, 'SECRET');
+    try {
+      const base = { from: 'me@example.com', to: 'x@example.com', subject: 's' };
+      await assert.rejects(buildRaw({ ...base, text: { path: secretFile } }, { keepBcc: false }), /File access rejected/);
+      await assert.rejects(buildRaw({ ...base, html: { path: secretFile } }, { keepBcc: false }), /File access rejected/);
+      await assert.rejects(
+        buildRaw({ ...base, attachments: [{ path: secretFile }] }, { keepBcc: false }),
+        /File access rejected/
+      );
+      await assert.rejects(buildRaw({ ...base, text: { href: 'http://127.0.0.1:9/' } }, { keepBcc: false }), /Url access rejected/);
+      for (const field of ['alternatives', 'attachments']) {
+        await assert.rejects(buildRaw({ ...base, text: 't', [field]: [{ href: 'http://127.0.0.1:9/' }] }, { keepBcc: false }), /Url access rejected/i, field);
+      }
+      for (const field of ['alternatives', 'icalEvent', 'amp', 'watchHtml', 'raw']) {
+        const value = field === 'alternatives' ? [{ path: secretFile }] : { path: secretFile };
+        await assert.rejects(buildRaw({ ...base, text: 't', [field]: value }, { keepBcc: false }), /File access rejected/i, field);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sendMessage never reads a local file or fetches a URL, even when handed one', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imap-mcp-secret-'));
+    const secretFile = join(dir, 'secret.txt');
+    writeFileSync(secretFile, 'SECRET');
+    const smtp = await startSmtp();
+    try {
+      const config = loadConfig(envFor(1, { SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' }));
+      const base = { from: 'me@example.com', to: 'x@example.com', subject: 's' };
+      await assert.rejects(sendMessage(config, { ...base, text: { path: secretFile } }), /File access rejected/i);
+      await assert.rejects(sendMessage(config, { ...base, text: 't', html: { href: 'http://127.0.0.1:9/' } }), /Url access rejected/i);
+      await assert.rejects(sendMessage(config, { ...base, text: 't', attachments: [{ path: secretFile }] }), /File access rejected/i);
+      await assert.rejects(sendMessage(config, { ...base, raw: { path: secretFile } }), /File access rejected/i);
+      assert.equal(smtp.received.length, 0, 'nothing reached the SMTP server');
+      await sendMessage(config, { ...base, text: 'plain' });
+      assert.equal(smtp.received.length, 1, 'a text message is sent');
+    } finally {
+      await new Promise((resolve) => smtp.server.close(resolve));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('bounded reads: get_email and a reply\'s quote never fetch a huge source whole (B3 F8)', () => {
+  /** A multipart message: `first` and `second` are its two parts' text, an attachment of `bytes` base64 bytes in between or after. */
+  const big = (subject, bytes, textFirst) => {
+    const line = `${'QUFB'.repeat(19)}\r\n`; // 78 bytes
+    const att = 'Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n' +
+      `Content-Disposition: attachment; filename="big.bin"\r\n\r\n${line.repeat(Math.ceil(bytes / line.length))}`;
+    const text = 'Content-Type: text/plain\r\n\r\nHello quote\r\n';
+    return {
+      raw: `From: Sam <sam@example.com>\r\nTo: me@example.com\r\nSubject: ${subject}\r\nMessage-ID: <${subject.replace(/ /g, '-')}@example.com>\r\n` +
+        'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="bb"\r\n\r\n' +
+        (textFirst ? `--bb\r\n${text}--bb\r\n${att}` : `--bb\r\n${att}--bb\r\n${text}`) + '--bb--\r\n',
+    };
+  };
+  let server;
+  let mcp;
+  const fetches = [];
+  // While set, the server leaves RFC822.SIZE out of its FETCH answers (it is optional to answer for a server that
+  // doesn't keep it), so only the bytes fetched tell a long message.
+  let withoutSize = false;
+  before(async () => {
+    const storage = LAYOUTS.gmail.storage();
+    storage.INBOX = {
+      messages: [big('over the read limit', 50 * 1024 * 1024, true), big('quote first', 3 * 1024 * 1024, true), big('quote last', 3 * 1024 * 1024, false)],
+    };
+    const recordFetch = (s) => {
+      const original = s.getCommandHandler('UID FETCH');
+      s.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
+        fetches.push(String(data));
+        const send = connection.send;
+        connection.send = (response, ...rest) => {
+          const items = response?.attributes?.[2];
+          if (withoutSize && Array.isArray(items)) {
+            const at = items.findIndex((a) => a?.type === 'ATOM' && /^RFC822\.SIZE$/i.test(a.value));
+            if (at !== -1) items.splice(at, 2);
+          }
+          return send.call(connection, response, ...rest);
+        };
+        return original(connection, parsed, data, (...done) => {
+          connection.send = send;
+          return callback(...done);
+        });
+      });
+    };
+    server = hoodiecrow({ storage, plugins: [...LAYOUTS.gmail.plugins, recordFetch] });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    mcp = await connectMcp(envFor(server.address().port));
+  });
+  after(async () => {
+    await mcp.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  it('get_email refuses a message over 50 MiB, fetching at most 50 MiB and a byte of it; a smaller one reads whole', async () => {
+    fetches.length = 0;
+    const res = await call(mcp, 'get_email', { uid: 1 });
+    assert.match(res.error ?? JSON.stringify(res), /^Error: UID 1 in "INBOX" is \d+ bytes; the most read whole is 52428800 bytes \(50 MiB\)\. .*download_attachment/);
+    assert.ok(fetches.some((f) => f.includes('BODY.PEEK[]<0.52428801>')), fetches.join('\n'));
+    const ok = await call(mcp, 'get_email', { uid: 2 });
+    assert.equal(ok.text.trim(), 'Hello quote');
+    assert.equal(ok.attachments[0].filename, 'big.bin');
+  });
+
+  it("a reply's quote reads at most 2 MiB of the original: text found there is quoted and marked cut, text after it is not", async () => {
+    fetches.length = 0;
+    const first = await call(mcp, 'create_draft', { reply_to_uid: 2, body: 'Thanks' });
+    assert.ok(!first.error, first.error);
+    assert.ok(fetches.some((f) => f.includes('BODY.PEEK[]<0.2097153>')), fetches.join('\n'));
+    const last = await call(mcp, 'create_draft', { reply_to_uid: 3, body: 'Thanks' });
+    assert.ok(!last.error, last.error);
+    const drafts = await inspect(server.address().port, LAYOUTS.gmail.drafts);
+    const text = (subject) => drafts.find((m) => m.parsed.subject === subject).parsed.text;
+    assert.match(text('Re: quote first'), /^Thanks\n\nSam wrote:\n> Hello quote\n> \[quoted text truncated\]/);
+    assert.equal(text('Re: quote last').trim(), 'Thanks\n\nSam wrote:\n> [quoted text truncated]', 'no text in the first 2 MiB: only the marker');
+  });
+
+  it('without the server\'s size (no RFC822.SIZE) the extra byte still tells a long message: refused, or its quote marked cut', async () => {
+    withoutSize = true;
+    try {
+      fetches.length = 0;
+      const res = await call(mcp, 'get_email', { uid: 1 });
+      assert.match(res.error ?? JSON.stringify(res), /^Error: UID 1 in "INBOX" is over 52428800 bytes; the most read whole is 52428800 bytes \(50 MiB\)\. /);
+      const ok = await call(mcp, 'get_email', { uid: 2 });
+      assert.equal(ok.text.trim(), 'Hello quote');
+      const reply = await call(mcp, 'create_draft', { reply_to_uid: 2, body: 'No size', subject: 'no size' });
+      assert.ok(!reply.error, reply.error);
+    } finally {
+      withoutSize = false;
+    }
+    const drafts = await inspect(server.address().port, LAYOUTS.gmail.drafts);
+    const quoted = drafts.find((m) => m.parsed.subject === 'Re: no size').parsed.text;
+    assert.equal(quoted.trim(), 'No size\n\nSam wrote:\n> Hello quote\n> [quoted text truncated]');
+  });
+});
+
+describe('SMTP failure after the message was handed over (D13)', () => {
+  const UNKNOWN = /^Error: The SMTP connection failed after the message was handed over \(.+\), so it is unknown whether it was sent\. Check the Sent folder .* before retrying: a retry may send it twice\.$/;
+  let imap;
+  let port;
+  before(async () => {
+    imap = await startImap('gmail');
+    port = imap.address().port;
+  });
+  after(async () => {
+    await new Promise((resolve) => imap.close(resolve));
+  });
+  /** `fn(mcp, smtp)` with an MCP client sending through a startFailingSmtp(fail) server. */
+  async function through(fail, fn) {
+    const smtp = await startFailingSmtp(fail);
+    const mcp = await connectMcp(envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' }));
+    try {
+      await fn(mcp, smtp);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => smtp.server.close(resolve));
+    }
+  }
+  const draftLeft = async (subject) =>
+    (await inspect(port, LAYOUTS.gmail.drafts)).filter((m) => m.parsed.subject === subject && !m.flags.includes('\\Deleted'));
+
+  it('send_email and send_draft: a connection dropped after the data, before the reply, is "unknown whether it was sent"', async () => {
+    await through('drop-after-data', async (mcp, smtp) => {
+      const sent = await call(mcp, 'send_email', { to: 'a@example.com', subject: 'd13 email', body: 'x' });
+      assert.match(sent.error ?? JSON.stringify(sent), UNKNOWN);
+      assert.equal(smtp.state.messages, 1, 'the whole message reached the server');
+      await call(mcp, 'create_draft', { to: 'a@example.com', subject: 'd13 draft', body: 'x' });
+      const [draft] = await draftLeft('d13 draft');
+      const res = await call(mcp, 'send_draft', { uid: draft.uid });
+      assert.match(res.error ?? JSON.stringify(res), UNKNOWN);
+      assert.equal(smtp.state.messages, 2);
+      assert.equal((await draftLeft('d13 draft')).length, 1, 'the draft is left as it was');
+      assert.ok(!(await inspect(port, LAYOUTS.gmail.sent)).some((m) => /^d13 /.test(m.parsed.subject)), 'no Sent copy');
+    });
+  });
+
+  it('a refusal before DATA, or a connection dropped on DATA, stays a plain error (nothing was handed over)', async () => {
+    for (const fail of ['refuse-rcpt', 'drop-before-data']) {
+      await through(fail, async (mcp, smtp) => {
+        const sent = await call(mcp, 'send_email', { to: 'a@example.com', subject: `d13 ${fail}`, body: 'x' });
+        assert.ok(sent.error, JSON.stringify(sent));
+        assert.doesNotMatch(sent.error, /unknown whether/, fail);
+        if (fail === 'refuse-rcpt') assert.match(sent.error, /550 No such user/);
+        await call(mcp, 'create_draft', { to: 'a@example.com', subject: `d13 draft ${fail}`, body: 'x' });
+        const [draft] = await draftLeft(`d13 draft ${fail}`);
+        const res = await call(mcp, 'send_draft', { uid: draft.uid });
+        assert.ok(res.error && !/unknown whether/.test(res.error), `${fail}: ${res.error}`);
+        assert.equal(smtp.state.messages, 0, `${fail}: no message reached the server`);
+        assert.ok(!smtp.state.commands.includes('DATA') || fail === 'drop-before-data', fail);
+      });
+    }
+  });
+
+  it('send_email and send_draft list the recipients the SMTP server accepted and rejected', async () => {
+    const smtp = await startSmtp({ rejectRcpt: ['nobody@example.com'] });
+    const mcp = await connectMcp(envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' }));
+    try {
+      const sent = await call(mcp, 'send_email', { to: 'a@example.com', cc: 'nobody@example.com', subject: 'd13 some', body: 'x' });
+      assert.equal(sent.sent, true, sent.error);
+      assert.deepEqual([sent.accepted, sent.rejected], [['a@example.com'], ['nobody@example.com']]);
+      await call(mcp, 'create_draft', { to: 'nobody@example.com', bcc: 'b@example.com', subject: 'd13 some draft', body: 'x' });
+      const [draft] = await draftLeft('d13 some draft');
+      const res = await call(mcp, 'send_draft', { uid: draft.uid });
+      assert.equal(res.sent, true, res.error);
+      assert.deepEqual([res.accepted, res.rejected], [['b@example.com'], ['nobody@example.com']]);
+      assert.equal(smtp.received.length, 2);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => smtp.server.close(resolve));
+    }
+  });
+
+  it('a reply refusing the message after its data is a plain error too: the server said it was not taken', async () => {
+    const refusing = await startSmtp({ rejectData: true });
+    const mcp = await connectMcp(envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(refusing.port), SMTP_SECURE: 'false' }));
+    try {
+      const sent = await call(mcp, 'send_email', { to: 'a@example.com', subject: 'd13 refused', body: 'x' });
+      assert.match(sent.error, /Message refused/);
+      assert.doesNotMatch(sent.error, /unknown whether/);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => refusing.server.close(resolve));
+    }
   });
 });
 
@@ -1847,7 +2390,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
       const mcp = await connectMcp(tlsEnv(envFor(port)));
       try {
         const res = await call(mcp, 'list_folders');
-        assert.match(res.error, /^Error: STARTTLS with the IMAP server failed \(.+\), so the password was not sent\. Use IMAP_TLS=true/);
+        assert.match(res.error, /^Error: STARTTLS with the IMAP server failed \(.+\), so the password was not sent\. If the server uses a self-signed certificate you trust \(a local bridge, say\), set IMAP_TLS_REJECT_UNAUTHORIZED=false; otherwise check its name and certificate\.$/);
         assert.doesNotMatch(res.error, /testpass/);
         assert.deepEqual(logins, [], 'the server never saw LOGIN');
       } finally {
@@ -1942,7 +2485,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
   it('SMTP: a STARTTLS that fails (an untrusted certificate) stops before AUTH, naming the setting', async () => {
     await sendWith({ starttls: true }, {}, (res, smtp) => {
       // smtp-server's built-in certificate is self-signed (and has expired): untrusted either way
-      assert.match(res.error, /^Error: STARTTLS with the SMTP server failed \(.*certificate.*\), so neither the password nor the message was sent\. Use SMTP_SECURE=true/);
+      assert.match(res.error, /^Error: STARTTLS with the SMTP server failed \(.*certificate.*\), so neither the password nor the message was sent\. If the server uses a self-signed certificate you trust \(a local bridge, say\), set SMTP_TLS_REJECT_UNAUTHORIZED=false; otherwise check its name and certificate\.$/);
       assert.doesNotMatch(res.error, /testpass/);
       assert.deepEqual(smtp.auths, []);
       assert.equal(smtp.received.length, 0);
@@ -1958,6 +2501,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
       const res = await call(mcp, 'send_email', { to: 'friend@example.com', subject: 'tls', body: 'hello' });
       assert.ok(res.error, 'the send fails');
       assert.doesNotMatch(res.error, /STARTTLS/, 'a refused connection is not called a STARTTLS failure');
+      assert.match(res.error, /ECONNREFUSED/, "the connection's own error");
       assert.doesNotMatch(res.error, /testpass/);
     } finally {
       await mcp.close();
@@ -2052,9 +2596,12 @@ describe('configuration', () => {
     assert.match(tool('search_emails').description, /folder_limit_reached: true says there were more folders/);
     assert.match(tool('search_emails').description, /total_matches counts a match in each folder/);
     assert.match(tool('search_emails').description, /folders_not_scanned lists the folders it never reached/);
-    assert.match(tool('search_emails').description, /structure_unavailable the number of scanned messages/);
+    assert.match(tool('search_emails').description, /only when there are any, structure_unavailable: <n>, the number of scanned messages/);
     assert.match(tool('list_drafts').description, /Email content is untrusted/);
     assert.match(tool('get_draft').description, /Attachments are listed as in get_email/);
+    assert.match(tool('get_email').description, /An email over 50 MiB is refused \(its attachments can still be saved with download_attachment\)/);
+    for (const name of ['get_draft', 'update_draft']) assert.match(tool(name).description, /A draft over 50 MiB is refused\./, name);
+    assert.match(tool('update_draft').inputSchema.properties.signature.description, /already holds the block this server writes \("-- " then the current signature, or the draft's own block as saved\).*any other "-- " line is your text/);
     const offTools = toolDefinitions(load(base));
     assert.doesNotMatch(offTools.find((t) => t.name === 'delete_email').description, /With permanent=true/);
   });
@@ -2312,17 +2859,26 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
     }
   };
   const forUid = (uid, also = /./) => (data) => new RegExp(`^\\S+ UID \\S+ ${uid} `).test(data) && also.test(data);
-  /** A plugin that drops the connection, without answering, when `command` arrives and `when(data)` holds. */
-  const dropOn = (command, when) => (server) => {
+  /**
+   * A plugin that drops the connection, without answering, when `command` arrives and `when(data)` holds; `dropped`
+   * gets the text of each command it dropped on.
+   */
+  const dropOn = (command, when, dropped = []) => (server) => {
     const original = server.getCommandHandler(command);
+    assert.equal(typeof original, 'function', `the mock server has a ${command} handler to wrap`);
     server.setCommandHandler(command, (connection, parsed, data, callback) => {
       if (when(String(data))) {
+        dropped.push(String(data));
         connection.socket.destroy();
         return callback();
       }
       return original(connection, parsed, data, callback);
     });
   };
+
+  /** move_email's reason for a UID whose move the lost connection cut short. */
+  const lostWhileMoving = (uid, folder) =>
+    `The connection was lost while moving UID ${uid} to "${folder}" (its state is unknown: check both folders before retrying)`;
 
   it('a refused \\Deleted flag makes only that UID partial, with "do not retry"', async () => {
     await withServer('plain', [refuse('UID STORE', forUid(15, /\\Deleted/i))], async (mcp, port) => {
@@ -2351,25 +2907,12 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
   });
 
   it('a connection lost mid-run stops it: that UID is of unknown state, the rest not_attempted', async () => {
-    const dropOnMove = (server) => {
-      const original = server.getCommandHandler('UID MOVE');
-      server.setCommandHandler('UID MOVE', (connection, parsed, data, callback) => {
-        if (forUid(15)(String(data))) {
-          connection.socket.destroy();
-          return callback();
-        }
-        return original(connection, parsed, data, callback);
-      });
-    };
-    await withServer('gmail', [dropOnMove], async (mcp, port) => {
+    await withServer('gmail', [dropOn('UID MOVE', forUid(15))], async (mcp, port) => {
       const res = await call(mcp, 'move_email', { uids: [13, 15, 17, 19], target_folder: 'Archive' });
       assert.ok(!res.error, res.error);
       assert.deepEqual([res.moved, res.not_attempted], [[13], [17, 19]]);
       assert.deepEqual(Object.keys(res.failed), ['15']);
-      assert.equal(
-        res.failed[15],
-        'The connection was lost while moving UID 15 to "Archive" (its state is unknown: check both folders before retrying)'
-      );
+      assert.equal(res.failed[15], lostWhileMoving(15, 'Archive'));
       const inbox = await inspect(port, 'INBOX');
       for (const uid of [15, 17, 19]) assert.ok(inbox.some((m) => m.uid === uid && !m.flags.includes('\\Deleted')), `UID ${uid} untouched`);
       assert.deepEqual((await inspect(port, 'Archive')).map((m) => m.parsed.subject), ['Message 13']);
@@ -2381,7 +2924,7 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
     await withServer('plain', [dropOn('UID STORE', forUid(13, /\\Deleted/i))], async (mcp, port) => {
       const res = await call(mcp, 'move_email', { uids: [13, 15, 17], target_folder: LAYOUTS.plain.archive });
       assert.ok(!res.error, res.error);
-      assert.deepEqual([res.moved, res.partial_uids, res.not_attempted, res.failed], [[], [13], [15, 17], undefined]);
+      assert.deepEqual([res.moved, res.partial, res.partial_uids, res.not_attempted, res.failed], [[], true, [13], [15, 17], undefined]);
       assert.match(res.source_message[13], /\(do not retry\)$/);
       assert.deepEqual((await inspect(port, LAYOUTS.plain.archive)).map((m) => m.parsed.subject), ['Message 13']);
     });
@@ -2393,10 +2936,7 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
       assert.ok(!res.error, res.error);
       assert.deepEqual([res.moved, res.not_attempted], [[13], [17]]);
       assert.deepEqual(Object.keys(res.failed), ['15']);
-      assert.equal(
-        res.failed[15],
-        'The connection was lost while moving UID 15 to "INBOX.Archive" (its state is unknown: check both folders before retrying)'
-      );
+      assert.equal(res.failed[15], lostWhileMoving(15, 'INBOX.Archive'));
       const inbox = await inspect(port, 'INBOX');
       for (const uid of [15, 17]) assert.ok(!inbox.find((m) => m.uid === uid).flags.includes('\\Deleted'), `UID ${uid} untouched`);
     });
@@ -2414,9 +2954,12 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
 
   it('a connection lost on the first of two changes stops the mark: the second one throws, the outcomes are kept', async () => {
     // The add on 5 gets no answer; the removal then meets a closed connection and throws, inside the same UID
-    await withServer('gmail', [dropOn('UID STORE', forUid(5, /\+FLAGS/i))], async (mcp, port) => {
+    const dropped = [];
+    await withServer('gmail', [dropOn('UID STORE', forUid(5, /\+FLAGS/i), dropped)], async (mcp, port) => {
       const res = await call(mcp, 'mark_email', { uids: [3, 5, 7], seen: true, flagged: false });
       assert.ok(!res.error, res.error);
+      assert.equal(dropped.length, 1);
+      assert.match(dropped[0], /^\S+ UID STORE 5 \+FLAGS/i, 'the drop was on the add, the first of the two changes');
       assert.deepEqual([res.updated, res.not_updated, res.not_attempted], [[3], [5], [7]]);
       assert.ok((await inspect(port, 'INBOX')).find((m) => m.uid === 3).flags.includes('\\Seen'), 'UID 3 was marked');
     });
@@ -2685,14 +3228,14 @@ for (const layout of Object.keys(LAYOUTS)) {
       const drafts = LAYOUTS[layout].drafts;
       assert.deepEqual(await call(mcp, 'download_attachment', { uid: 1, folder: drafts }), [{ index: 0, filename: 'draft.pdf', saved_as: 'received/draft.pdf', size: 9 }]);
       assert.equal(readFileSync(received('draft.pdf'), 'utf8'), 'IN-DRAFTS');
-      assert.match((await call(mcp, 'download_attachment', { uid: 2, folder: drafts })).error, new RegExp(`No message with UID 2 in "${drafts.replace(/[[\]]/g, '\\$&')}"`));
+      assert.match((await call(mcp, 'download_attachment', { uid: 2, folder: drafts })).error, new RegExp(`No message with UID 2 in "${escapeRegExp(drafts)}"`));
     });
 
     it('saves at most 100 per call; the rest are left for index', async () => {
       const res = await call(mcp, 'download_attachment', { uid: 8 });
       assert.equal(res.length, MANY);
       assert.ok(res.slice(0, 100).every((r) => r.saved_as), 'the first 100 saved');
-      assert.deepEqual(res[100], { index: 100, filename: 'm100.txt', failed: 'not attempted: at most 100 per call; save it with index' });
+      assert.deepEqual(res[100], { index: 100, filename: 'm100.txt', failed: 'not attempted: at most 100 are tried per call; save it with index' });
       assert.ok(!existsSync(received('m100.txt')));
       assert.equal((await call(mcp, 'download_attachment', { uid: 8, index: 100 }))[0].saved_as, 'received/m100.txt');
     });
@@ -2834,6 +3377,20 @@ describe('attachment folder: startup and changes after it (B9)', () => {
       mkdirSync(receivedDir);
       // A new real folder at the same path resolves to the same real path, so it is received/ again
       assert.deepEqual((await call(mcp, 'download_attachment', { uid: 2 })).map((x) => x.saved_as), ['received/x.pdf']);
+      // ATTACHMENT_DIR itself moved after startup: the error and its advice name ATTACHMENT_DIR, not received/
+      const movedRoot = `${r.dir}-moved`;
+      renameSync(r.dir, movedRoot);
+      try {
+        const gone = await call(mcp, 'download_attachment', { uid: 2 });
+        assert.equal(
+          gone.error,
+          'Error: ATTACHMENT_DIR is no longer the folder the server started with (ATTACHMENT_DIR does not exist), so nothing more was done with its received/. Put the real folder back at ATTACHMENT_DIR\'s path (the server takes it again there), or fix ATTACHMENT_DIR and restart the server.'
+        );
+        assert.match((await call(mcp, 'list_attachments')).error, /^Error: ATTACHMENT_DIR is no longer the folder .* nothing more was done with its outbox\//);
+      } finally {
+        renameSync(movedRoot, r.dir);
+      }
+      assert.ok(Array.isArray(await call(mcp, 'download_attachment', { uid: 2 })), 'back at its path, it is ATTACHMENT_DIR again');
     } finally {
       await mcp.close();
       await new Promise((resolve) => imap.close(resolve));
@@ -2841,11 +3398,11 @@ describe('attachment folder: startup and changes after it (B9)', () => {
   });
 
   /** An MCP client on a hoodiecrow (gmail layout) holding `inbox`, ATTACHMENT_DIR at a fresh root; `fn(mcp, root)`. */
-  async function withAttachments(inbox, extraPlugins, fn) {
+  async function withAttachments(inbox, extraPlugins, fn, env = {}) {
     const r = fresh();
     const imap = hoodiecrow({ storage: { INBOX: inbox, '': { separator: '/', folders: {} } }, plugins: [...LAYOUTS.gmail.plugins, ...extraPlugins] });
     await new Promise((resolve) => imap.listen(0, '127.0.0.1', resolve));
-    const mcp = await connectMcp(envFor(imap.address().port, { ATTACHMENT_DIR: r.dir }));
+    const mcp = await connectMcp(envFor(imap.address().port, { ATTACHMENT_DIR: r.dir, ...env }));
     try {
       await fn(mcp, r);
     } finally {
@@ -2885,6 +3442,15 @@ describe('attachment folder: startup and changes after it (B9)', () => {
       assert.deepEqual(readdirSync(join(r.dir, 'received')), ['plain.txt'], 'no still-encoded file written');
       assert.equal(readFileSync(join(r.dir, 'received', 'plain.txt'), 'utf8'), 'plain text');
     });
+    // A base64 part over the limit once decoded (2,100 bytes; not over by the 90% estimate, so it is fetched) is
+    // refused with the limit, as it would be with the header; one under it still fails as not decodable.
+    const sized = 'From: s@example.com\r\nSubject: enc size\r\nMessage-ID: <encsize@example.com>\r\n' +
+      mime('mixed', ['Content-Type: text/plain\r\n\r\nEnc', filePart('over.bin', 'o'.repeat(2100)), filePart('under.bin', 'u'.repeat(1900))]);
+    await withAttachments({ messages: [{ raw: sized }] }, [emptyMime], async (mcp) => {
+      const res = await call(mcp, 'download_attachment', { uid: 1 });
+      assert.deepEqual(res[0], { index: 0, filename: 'over.bin', refused: 'it is about 2100 bytes; the most is 2000 bytes (MAX_ATTACHMENT_BYTES)' });
+      assert.match(res[1].failed, /^not saved: the server's header for it gives none/);
+    }, { MAX_ATTACHMENT_BYTES: '2000' });
   });
 
   it("a file created in received/ that resolves elsewhere, or can't be resolved, is removed again: no empty file is left", async () => {
@@ -2920,6 +3486,71 @@ describe('attachment folder: startup and changes after it (B9)', () => {
       assert.deepEqual(readdirSync(join(r.dir, 'received')), [], 'no empty x.pdf left behind');
       assert.deepEqual(readdirSync(elsewhere), []);
       assert.deepEqual((await call(mcp, 'download_attachment', { uid: 2, index: 1 })).map((x) => x.saved_as), ['received/x.pdf']);
+    });
+  });
+
+  it('a failed write removes the partial file; one the server cannot prove it created (no file ids, another file at the name) is left and named (D16)', async () => {
+    await withAttachments(b9Inbox(), [], async (mcp, r) => {
+      await call(mcp, 'list_attachments'); // makes outbox/ and received/
+      const received = join(r.dir, 'received');
+      // server.js imports these from node:fs; syncBuiltinESMExports carries the stand-ins over to its bindings.
+      const fs = require('node:fs');
+      const original = { writeSync: fs.writeSync, fstatSync: fs.fstatSync, realpath: fs.realpathSync.native };
+      let mode;
+      let noIds = false;
+      fs.writeSync = (fd, data, offset, length, ...rest) => {
+        if (!mode) return original.writeSync(fd, data, offset, length, ...rest);
+        original.writeSync(fd, data, offset, Math.min(length, 3)); // a partial file
+        if (mode === 'foreign') {
+          renameSync(join(received, 'x.pdf'), join(r.base, 'moved.pdf'));
+          writeFileSync(join(received, 'x.pdf'), 'FOREIGN');
+        }
+        throw Object.assign(new Error('ENOSPC: simulated'), { code: 'ENOSPC' });
+      };
+      fs.fstatSync = (fd, options) => {
+        const st = original.fstatSync(fd, options);
+        // FAT/exFAT and some network shares: every file id is 0.
+        return noIds && options?.bigint ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ino: 0n }) : st;
+      };
+      syncBuiltinESMExports();
+      const failed = async () => (await call(mcp, 'download_attachment', { uid: 2, index: 1 }))[0].failed;
+      const results = {};
+      try {
+        mode = 'plain';
+        results.plain = await failed();
+        results.plainLeft = readdirSync(received);
+        noIds = true;
+        results.noIds = await failed();
+        results.noIdsLeft = readFileSync(join(received, 'x.pdf'), 'utf8');
+        rmSync(join(received, 'x.pdf'));
+        mode = 'foreign';
+        noIds = false;
+        results.foreign = await failed();
+        results.foreignLeft = readFileSync(join(received, 'x.pdf'), 'utf8');
+        // The check before the write, on a file system without ids: the empty file is left and named too.
+        rmSync(join(received, 'x.pdf'));
+        mode = undefined;
+        noIds = true;
+        fs.realpathSync.native = (path, ...rest) => {
+          if (basename(path) === 'x.pdf') throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' });
+          return original.realpath(path, ...rest);
+        };
+        results.unchecked = await failed();
+      } finally {
+        Object.assign(fs, { writeSync: original.writeSync, fstatSync: original.fstatSync });
+        fs.realpathSync.native = original.realpath;
+        syncBuiltinESMExports();
+      }
+      const noIdsLeft = "received/x.pdf was left: this file system gives no file ids, so the server can't prove it is the file it created; remove it yourself if it is incomplete.";
+      assert.equal(results.plain, 'could not write received/x.pdf (ENOSPC)', 'with file ids the partial file is removed');
+      assert.deepEqual(results.plainLeft, [], 'no partial file left');
+      assert.equal(results.noIds, `could not write received/x.pdf (ENOSPC). ${noIdsLeft}`);
+      assert.equal(results.noIdsLeft, 'PDF', 'the partial file is left where the error says');
+      assert.equal(results.foreign, 'could not write received/x.pdf (ENOSPC). received/x.pdf was left: it is no longer the file the server created.');
+      assert.equal(results.foreignLeft, 'FOREIGN', 'the other file at the name is never removed');
+      assert.equal(results.unchecked, `could not check received/x.pdf (EIO). ${noIdsLeft}`);
+      assert.deepEqual(readdirSync(received), ['x.pdf'], 'the empty file is left and named');
+      assert.equal(readFileSync(join(r.base, 'moved.pdf'), 'utf8'), 'PDF', 'the moved partial file is not followed');
     });
   });
 
@@ -3145,6 +3776,30 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual((await attachmentsOf((await draft('b10 cids 2')).raw)).map((a) => a.filename).sort(), [...shown].sort());
     });
 
+    it('update_draft: a cid: link counts only in src=, href= and CSS url(), with entities, CSS escapes and nested parentheses read', async () => {
+      const img = (cid, name) =>
+        `--RR\r\nContent-Type: image/png\r\nContent-ID: <${cid}>\r\nContent-Disposition: inline; filename="${name}"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n`;
+      const html =
+        '<style>.a { background: url( "cid:st1" ) }</style>' +
+        '<p style="background: url(cid:nest(1))">a</p><p style="background:url(cid:esc\\(2\\))">b</p>' +
+        '<p style="background: url(&quot;cid:q3&quot;)">c</p><img src="cid:amp&amp;2"><a href=\'cid:hr1\'>d</a>' +
+        // Not links: prose, title=, name=, an alt that mentions src=
+        '<p title="cid:title1" name=cid:name1 alt="src=cid:alt1">prose cid:prose1 and url(cid:prose2)</p>' +
+        // Links in comments count (Outlook shows its conditional comments); a numeric reference to no character is U+FFFD
+        '<!--[if mso]><img src="cid:mso1"><![endif]--><style>/* url(cid:cssc1) */</style>' +
+        '<img src="cid:bad&#xD800;1"><img src="cid:zero&#0;1"><img src="cid:&#x41;ok">';
+      const related =
+        'Content-Type: multipart/related; boundary="RR"\r\n\r\n--RR\r\nContent-Type: text/html\r\n\r\n' + html + '\r\n' +
+        img('st1', 'st1.png') + img('nest(1)', 'nest.png') + img('esc(2)', 'esc.png') + img('q3', 'q3.png') + img('amp&2', 'amp.png') +
+        img('hr1', 'hr1.png') + img('title1', 'title1.png') + img('name1', 'name1.png') + img('alt1', 'alt1.png') +
+        img('prose1', 'prose1.png') + img('prose2', 'prose2.png') + img('mso1', 'mso1.png') + img('cssc1', 'cssc1.png') +
+        img('bad&#xD800;1', 'bad.png') + img('zero&#0;1', 'zero.png') + img('Aok', 'aok.png') + '--RR--';
+      await appendRaw(port, L.drafts, 'From: me@example.com\r\nTo: x@example.com\r\nSubject: b10 links\r\n' + mime('mixed', [related]));
+      const res = await call(mcp, 'update_draft', { uid: await draftUid('b10 links'), subject: 'b10 links 2', attachments: [] });
+      const shown = ['st1.png', 'nest.png', 'esc.png', 'q3.png', 'amp.png', 'hr1.png', 'mso1.png', 'cssc1.png', 'aok.png'];
+      assert.deepEqual(res.kept_attachments, shown.map((filename) => ({ filename, size: 6 })), JSON.stringify(res));
+    });
+
     it('update_draft keeps each stored part with the type and charset it declares, also unnamed, inline, encoded-name and empty ones', async () => {
       const latin = Buffer.from('caf\u00e9', 'latin1');
       const part = (headers, content) => `${headers}\r\nContent-Transfer-Encoding: base64\r\n\r\n${Buffer.from(content).toString('base64')}`;
@@ -3263,7 +3918,7 @@ describe('attachments: what is never attached (B10)', () => {
   });
 
   it('refuses what is not a regular file of its own directly in outbox/', async () => {
-    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const esc = escapeRegExp;
     const outboxFile = (name, why) => new RegExp(`^Error: outbox/${esc(name)} ${why}; nothing was saved or sent$`);
     await refused(['inbound.txt'], outboxFile('inbound.txt', 'does not exist \\(see list_attachments\\)'));
     await refused(['nope.txt'], outboxFile('nope.txt', 'does not exist \\(see list_attachments\\)'));
@@ -3317,7 +3972,7 @@ describe('attachments: what is never attached (B10)', () => {
     const before = await drafts();
     for (const args of [{ body: { path: secret } }, { html: { path: secret } }, { body: { href: 'http://127.0.0.1:9/' } }]) {
       const res = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 path', ...args });
-      assert.match(res.error ?? JSON.stringify(res), /^Error: (body|html) must be text$/);
+      assert.match(res.error ?? JSON.stringify(res), /^Error: (body|html) must be text, not an object: give it as plain text \(a string\)$/);
       assert.match((await call(mcp, 'send_email', { to: 'r@example.com', subject: 'b10 path', ...args })).error, /must be text/);
       assert.match((await call(mcp, 'update_draft', { uid: 1, ...args })).error, /must be text/);
     }
@@ -3481,7 +4136,7 @@ describe('attachments: limits of a whole message, swaps and the read (B10)', () 
         assert.deepEqual(opened, ['ok.txt'], 'the second name is never read');
         // Attached by a case variant: under the file's own name
         const variant = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 variant', body: 'x', attachments: ['OK.TXT'] });
-        assert.deepEqual(variant.attachments, [{ name: 'OK.TXT', size: 4 }]);
+        assert.deepEqual(variant.attachments, [{ name: 'OK.TXT', attached_as: 'ok.txt', size: 4 }], 'the real name is reported too');
         const saved = (await inspect(port, LAYOUTS.gmail.drafts)).find((m) => m.parsed.subject === 'b10 variant');
         assert.deepEqual((await attachmentsOf(saved.raw)).map((a) => a.filename), ['ok.txt']);
       } else {
@@ -3492,7 +4147,7 @@ describe('attachments: limits of a whole message, swaps and the read (B10)', () 
       const long = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 short', body: 'x', attachments: ['AVERYL~1.TXT'] });
       if (existsSync(join(s.outbox, 'B10HID~1'))) {
         assert.equal(hidden.error, 'Error: outbox/B10HID~1 is another name for ".b10hidden", which can\'t be attached: it starts with a dot (hidden files are never attached); nothing was saved or sent');
-        assert.deepEqual(long.attachments, [{ name: 'AVERYL~1.TXT', size: 4 }], JSON.stringify(long));
+        assert.deepEqual(long.attachments, [{ name: 'AVERYL~1.TXT', attached_as: 'averylongname.txt', size: 4 }], JSON.stringify(long));
         const saved = (await inspect(port, LAYOUTS.gmail.drafts)).find((m) => m.parsed.subject === 'b10 short');
         assert.deepEqual((await attachmentsOf(saved.raw)).map((a) => [a.filename, a.content.toString()]), [['averylongname.txt', 'LONG']]);
       } else {
@@ -3577,6 +4232,7 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
 
   /** An ID field list as an object, checking each field appears once (the list is pairs, in no set order). */
   const idFields = (list) => {
+    assert.ok(Array.isArray(list) && list.length % 2 === 0, `an ID field list is name/value pairs, got ${JSON.stringify(list)}`);
     const pairs = [];
     for (let i = 0; i < list.length; i += 2) pairs.push([list[i], list[i + 1]]);
     const fields = Object.fromEntries(pairs);
@@ -3584,20 +4240,35 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
     return fields;
   };
 
-  /** Like 163.com: SELECT and EXAMINE are refused on a connection that hasn't sent ID. */
-  const requireId = (command) => (server) => {
-    const original = server.getCommandHandler(command);
-    server.setCommandHandler(command, (connection, parsed, data, callback) => {
-      if (connection.sentId) return original(connection, parsed, data, callback);
-      connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'Unsafe Login. Please contact kefu@188.com for help' }] }, command, parsed, data);
-      return callback();
-    });
+  /**
+   * Like 163.com, which refuses SELECT and EXAMINE: each of `commands` is refused on a connection that hasn't sent ID.
+   * It notes the ID itself (wrapping the server's ID handler, when it has one), so it needs no other plugin.
+   */
+  const requireId = (...commands) => (server) => {
+    const id = server.getCommandHandler('ID');
+    if (id) {
+      server.setCommandHandler('ID', (connection, parsed, data, callback) => {
+        connection.sentId = true;
+        return id(connection, parsed, data, callback);
+      });
+    }
+    for (const command of commands) {
+      const original = server.getCommandHandler(command);
+      assert.equal(typeof original, 'function', `the mock server has a ${command} handler to wrap`);
+      server.setCommandHandler(command, (connection, parsed, data, callback) => {
+        if (connection.sentId) return original(connection, parsed, data, callback);
+        connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'Unsafe Login. Please contact kefu@188.com for help' }] }, command, parsed, data);
+        return callback();
+      });
+    }
   };
 
   it('a server advertising ID receives exactly the name and the version, before any folder is opened', async () => {
     const { VERSION } = await import('../server.js');
     const ids = [];
-    await withServers(['ID', recordIds(ids), requireId('SELECT'), requireId('EXAMINE')], {}, async (mcp, port) => {
+    // Every command the four tools send that opens or lists anything is refused before ID: LIST (list_folders,
+    // and the Drafts lookup), SELECT and EXAMINE (list_emails, list_drafts), APPEND (create_draft).
+    await withServers(['ID', recordIds(ids), requireId('SELECT', 'EXAMINE', 'LIST', 'APPEND')], {}, async (mcp, port) => {
       const res = await call(mcp, 'list_folders');
       assert.ok(!res.error, res.error);
       const listed = await call(mcp, 'list_emails', { folder: 'INBOX' });
@@ -3611,12 +4282,13 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
 
   it('a server that refuses SELECT before ID refuses a client that sends none', async () => {
     // The fixture above, proven to refuse: without the ID plugin no client sends ID, so SELECT gets NO.
-    const imap = hoodiecrow({ storage: LAYOUTS.gmail.storage(), plugins: [...LAYOUTS.gmail.plugins, requireId('SELECT')] });
+    const imap = hoodiecrow({ storage: LAYOUTS.gmail.storage(), plugins: [...LAYOUTS.gmail.plugins, requireId('SELECT', 'LIST')] });
     await new Promise((resolve) => imap.listen(0, '127.0.0.1', resolve));
     const client = new ImapFlow({ host: '127.0.0.1', port: imap.address().port, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
     try {
       await client.connect();
       await assert.rejects(client.mailboxOpen('INBOX'));
+      await assert.rejects(client.list(), 'LIST is refused too');
     } finally {
       await client.logout().catch(() => {});
       await new Promise((resolve) => imap.close(resolve));
@@ -3668,12 +4340,17 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
     }, { SMTP_SAVE_SENT: 'true' });
   });
 
-  it('the Proton match: a one-field ID (sent again after LOGIN), any case, within the first 200 characters', async () => {
+  it('the Proton match (D17): a one-field ID (sent again after LOGIN), any case, at the start after trimming, within the bound', async () => {
+    // "proton" just fits in the first SERVER_ID_NAME_CHARS characters after the spaces, then just doesn't.
+    const fits = SERVER_ID_NAME_CHARS - 'proton'.length;
     const cases = [
       { id: { name: 'Proton Mail Bridge' }, skipped: true, twice: true },
       { id: { name: 'PROTONMAIL BRIDGE', version: '1' }, skipped: true },
-      { id: { name: `${'x'.repeat(194)}proton`, version: '1' }, skipped: true },
-      { id: { name: `${'x'.repeat(195)}proton`, version: '1' }, skipped: false },
+      { id: { name: '  proton mail bridge  ', version: '1' }, skipped: true },
+      { id: { name: `${' '.repeat(fits)}proton`, version: '1' }, skipped: true },
+      { id: { name: `${' '.repeat(fits + 1)}proton`, version: '1' }, skipped: false },
+      { id: { name: 'Not Proton Mail Bridge', version: '1' }, skipped: false },
+      { id: { name: `${'x'.repeat(fits)}proton`, version: '1' }, skipped: false },
       { id: { name: 'Dovecot (proto)', version: '1' }, skipped: false },
       { skipped: false }, // ID advertised, answered NIL: serverInfo is {}
     ];
@@ -3709,5 +4386,7 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
     assert.equal(sentCopySkipped(config({})), null);
     assert.equal(sentCopySkipped(config({}), { serverInfo: null }), null);
     assert.equal(sentCopySkipped(config({}), { serverInfo: { name: ['proton'] } }), null);
+    assert.equal(sentCopySkipped(config({}), { serverInfo: { name: 'Not Proton' } }), null, 'only a name that starts with it');
+    assert.equal(sentCopySkipped(config({}), { serverInfo: { name: ' protonmail ' } }), SKIPPED);
   });
 });

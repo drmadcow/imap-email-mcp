@@ -83,7 +83,8 @@ describe('credential store: the command per platform (B8)', () => {
       assert.ok(!args.some((a) => a.includes(piece)), `an argument holds ${JSON.stringify(piece)}`);
     }
     assert.ok(script.includes(`$env:${WINDOWS_NAME_VAR}`), 'the script reads the name from the environment');
-    // A CredReadW failure other than "not found" is its own exit (3); Add-Type stays outside that catch.
+    // A CredReadW failure other than "not found" is its own exit (3); Add-Type stays outside that catch. These two
+    // checks pin the script's text (the exit-3 behaviour itself is pinned by the failures table below).
     assert.match(script, /try \{ \$blob = \[ImapEmailMcpCredRead\]::Read\(\$env:IMAP_EMAIL_MCP_CREDENTIAL_NAME\) \} catch \{ exit 3 \}/);
     assert.ok(script.indexOf('Add-Type') < script.indexOf('try {'), 'Add-Type is not inside the try');
     // The child keeps the rest of the environment but never gets a password variable or a stale name.
@@ -393,8 +394,10 @@ describe('credential store: a real round-trip through Windows Credential Manager
     assert.ok(!gone.message.includes(value));
   });
 
-  it('save-password.ps1 saves from standard input, prints the name as a JSON string, and --remove deletes it', async () => {
-    const name = `imap-email-mcp-test-${randomUUID()} it's "q" \\ $(x)`;
+  for (const [what, extra] of [['quotes, a backslash and $(…)', ` it's "q" \\ $(x)`], ['non-ASCII and control characters', ' ünï € \u0001\u001f\t end']]) {
+  it(`save-password.ps1 saves from standard input, prints the name as a JSON string (${what}), and --remove deletes it`, async () => {
+    // The JSON line is written as UTF-8 bytes, so a non-ASCII name survives the pipe; ConvertTo-Json escapes controls.
+    const name = `imap-email-mcp-test-${randomUUID()}${extra}`;
     const value = `pw-${randomUUID()} ünï "z"`;
     const { file } = credentialCommand('x', { platform: 'win32' });
     const script = fileURLToPath(new URL('../save-password.ps1', import.meta.url));
@@ -417,11 +420,16 @@ describe('credential store: a real round-trip through Windows Credential Manager
       const rm = await run([name, '--remove']);
       assert.equal(rm.code, 0, rm.stderr);
       removed = true;
+      // A failure naming it is UTF-8 on standard error too, the same name as in the JSON line.
+      const again = await run([name, '--remove']);
+      assert.equal(again.code, 1, again.stderr);
+      assert.equal(again.stderr.trim(), `No credential named "${name}"; nothing removed.`);
     } finally {
       if (!removed) await powershell(TEST_CRED_SCRIPT, { TEST_CRED_ACTION: 'delete', TEST_CRED_NAME: name });
     }
     assert.match((await rejection(readCredential(name))).message, /no Generic credential has this name/);
   });
+  }
 });
 
 /**

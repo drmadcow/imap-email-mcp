@@ -26,10 +26,20 @@
 $ErrorActionPreference = 'Stop'
 $Marker = 'imap-email-mcp mail password (save-password.ps1)'
 
+# A line as UTF-8 bytes on standard output (or with -ToError, standard error), whatever the console code page: a name
+# with non-ASCII characters then reaches a pipe or a file as written (Write-Output and [Console]::Error would encode
+# it in the OEM code page), as credentials.js's reader does, and the same in a failure as in the JSON line.
+function Write-Utf8Line([string]$text, [switch]$ToError) {
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($text + [Environment]::NewLine)
+  $out = if ($ToError) { [Console]::OpenStandardError() } else { [Console]::OpenStandardOutput() }
+  $out.Write($bytes, 0, $bytes.Length)
+  $out.Flush()
+}
+
 function Show-Usage {
-  [Console]::Error.WriteLine('Usage: save-password.ps1 <credential-name> [--remove]')
-  [Console]::Error.WriteLine('  Saves the mail password in Windows Credential Manager under <credential-name>,')
-  [Console]::Error.WriteLine('  or with --remove deletes it. The password is asked for; it is never an argument.')
+  Write-Utf8Line -ToError ('Usage: save-password.ps1 <credential-name> [--remove]')
+  Write-Utf8Line -ToError ('  Saves the mail password in Windows Credential Manager under <credential-name>,')
+  Write-Utf8Line -ToError ('  or with --remove deletes it. The password is asked for; it is never an argument.')
 }
 
 $name = $null
@@ -43,7 +53,7 @@ foreach ($a in $args) {
 }
 if ([string]::IsNullOrWhiteSpace($name)) { Show-Usage; exit 64 }
 $name = $name.Trim()
-if ($name.Contains([char]0)) { [Console]::Error.WriteLine('The name must not contain a NUL character.'); exit 64 }
+if ($name.Contains([char]0)) { Write-Utf8Line -ToError ('The name must not contain a NUL character.'); exit 64 }
 
 Add-Type -TypeDefinition @'
 using System;
@@ -141,15 +151,15 @@ $comment = $null
 $exists = [ImapEmailMcpSavePassword]::Exists($name, [ref]$comment)
 $shown = '"' + $name + '"'
 if ($exists -and $comment -ne $Marker) {
-  [Console]::Error.WriteLine("A credential named $shown already exists and was not made by this script; it was left alone.")
-  [Console]::Error.WriteLine('Choose another name, or change it in Control Panel > Credential Manager > Windows Credentials.')
+  Write-Utf8Line -ToError ("A credential named $shown already exists and was not made by this script; it was left alone.")
+  Write-Utf8Line -ToError ('Choose another name, or change it in Control Panel > Credential Manager > Windows Credentials.')
   exit 1
 }
 
 if ($remove) {
-  if (-not $exists) { [Console]::Error.WriteLine("No credential named $shown; nothing removed."); exit 1 }
+  if (-not $exists) { Write-Utf8Line -ToError ("No credential named $shown; nothing removed."); exit 1 }
   [void][ImapEmailMcpSavePassword]::Delete($name)
-  Write-Output "Removed the credential $shown from Windows Credential Manager."
+  Write-Utf8Line "Removed the credential $shown from Windows Credential Manager."
   exit 0
 }
 
@@ -168,18 +178,18 @@ if ([Console]::IsInputRedirected) {
 } else {
   $password = Read-Secret "Mail password for $shown"
   $again = Read-Secret 'Again, to confirm'
-  if ($password -cne $again) { [Console]::Error.WriteLine('The two entries differ; nothing was saved.'); exit 1 }
+  if ($password -cne $again) { Write-Utf8Line -ToError ('The two entries differ; nothing was saved.'); exit 1 }
   $again = $null
 }
-if ($password -eq '') { [Console]::Error.WriteLine('The password is empty; nothing was saved.'); exit 1 }
+if ($password -eq '') { Write-Utf8Line -ToError ('The password is empty; nothing was saved.'); exit 1 }
 
 [ImapEmailMcpSavePassword]::Write($name, $password, $Marker)
 $ok = [ImapEmailMcpSavePassword]::Matches($name, $password)
 $password = $null
-if (-not $ok) { [Console]::Error.WriteLine("Saved $shown, but reading it back did not give the same value."); exit 1 }
+if (-not $ok) { Write-Utf8Line -ToError ("Saved $shown, but reading it back did not give the same value."); exit 1 }
 
-Write-Output "Saved the password as $shown in Windows Credential Manager and read it back (not shown)."
+Write-Utf8Line "Saved the password as $shown in Windows Credential Manager and read it back (not shown)."
 # The name as a JSON string, for the client's config file (a name may hold spaces, quotes or a backslash).
 $json = ConvertTo-Json -InputObject $name -Compress
-Write-Output 'Use it in the MCP server''s environment instead of IMAP_PASSWORD (or SMTP_PASSWORD), e.g. in the client''s JSON config:'
-Write-Output ('  "IMAP_PASSWORD_CREDENTIAL": ' + $json)
+Write-Utf8Line 'Use it in the MCP server''s environment instead of IMAP_PASSWORD (or SMTP_PASSWORD), e.g. in the client''s JSON config:'
+Write-Utf8Line ('  "IMAP_PASSWORD_CREDENTIAL": ' + $json)

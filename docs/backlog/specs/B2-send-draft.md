@@ -39,7 +39,7 @@ saved.
 
 1. Validate `uid` (`parseUid`). Resolve the Drafts folder; open it; `assertExists`.
 2. Fetch the draft's raw source (no `\Seen` change: read-only open for the fetch).
-3. Refuse a message over 25 MB (`MAX_SEND_BYTES`, the same limit B10 uses), and a draft with no recipient.
+3. Refuse a message over 25 MiB (`MAX_SEND_BYTES`, the same limit B10 uses), and a draft with no recipient.
 4. **Recipients** come from the parsed `To`, `Cc` and `Bcc` (mailparser address objects, groups expanded), deduped
    case-insensitively. Never from display text.
 5. **The message sent** is the stored source with exactly two header changes: every `Bcc` header (with its folded
