@@ -2014,6 +2014,9 @@ function providerSavesSent(host) {
   return /(^|\.)(gmail\.com|googlemail\.com|office365\.com|outlook\.com|hotmail\.com|live\.com)$/i.test(host || '');
 }
 
+/** How much of the IMAP server's ID name is searched for "proton" (the server's own text, so bounded). */
+const SERVER_ID_NAME_CHARS = 200;
+
 /**
  * Whether the IMAP server's ID (imapflow's serverInfo, set when the server answered ID) names Proton Mail Bridge,
  * which files sent mail itself. The ID is the server's own text: it is only tested here, on a bounded prefix, and is
@@ -2021,14 +2024,14 @@ function providerSavesSent(host) {
  */
 function imapServerSavesSent(client) {
   const name = client?.serverInfo?.name;
-  return typeof name === 'string' && name.slice(0, 200).toLowerCase().includes('proton');
+  return typeof name === 'string' && name.slice(0, SERVER_ID_NAME_CHARS).toLowerCase().includes('proton');
 }
 
 /**
  * Why sent mail isn't filed in Sent here (SMTP_SAVE_SENT, or a provider that files it itself), or null to file it.
  * With `client`, the IMAP connection that would write the copy, auto also skips for a server whose ID is Proton's.
  */
-function sentCopySkipped(config, client) {
+export function sentCopySkipped(config, client = null) {
   const providerSaves = providerSavesSent(config.smtp.host) || imapServerSavesSent(client);
   const save = config.saveSent === 'true' || (config.saveSent === 'auto' && !providerSaves);
   if (save) return null;
@@ -2991,6 +2994,7 @@ export const handlers = {
       transporter.close();
     }
 
+    // No IMAP connection yet: decide on the settings alone, then again on the connection that would write the copy.
     let sentCopy = sentCopySkipped(config);
     if (!sentCopy) {
       try {

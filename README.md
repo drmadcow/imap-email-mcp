@@ -196,7 +196,7 @@ When the IMAP server advertises `ID` (RFC 2971), the client identifies itself as
 | `IMAP_USER` / `IMAP_PASSWORD` | The username and the **Bridge password** Bridge shows for the account, not your Proton account password (or store it with `IMAP_PASSWORD_CREDENTIAL`) |
 | `NODE_EXTRA_CA_CERTS` | Path of Bridge's certificate, exported from Bridge's settings (PEM), so Node trusts it |
 
-Bridge's certificate is self-signed. Trusting it with `NODE_EXTRA_CA_CERTS` (set with the other variables in your MCP client's config; Node reads it at startup) keeps certificate checks on; prefer it to `IMAP_TLS_REJECT_UNAUTHORIZED=false`/`SMTP_TLS_REJECT_UNAUTHORIZED=false`, which accept any certificate. Bridge files sent mail in Sent itself, so with `SMTP_SAVE_SENT=auto` no copy is added (`sent_copy: "skipped (provider files sent mail itself)"`).
+Bridge's certificate is self-signed. Trusting it with `NODE_EXTRA_CA_CERTS` (set with the other variables in your MCP client's config; Node reads it at startup) keeps certificate checks on; prefer it to `IMAP_TLS_REJECT_UNAUTHORIZED=false`/`SMTP_TLS_REJECT_UNAUTHORIZED=false`, which accept any certificate. Bridge files sent mail in Sent itself, so with `SMTP_SAVE_SENT=auto` no copy is added (`sent_copy: "skipped (provider files sent mail itself)"`). The skip relies on Bridge naming itself in its IMAP ID; if `sent_copy` still says `saved to …` and Sent shows each message twice, set `SMTP_SAVE_SENT=false`.
 
 ## Available Tools
 

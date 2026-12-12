@@ -15,7 +15,7 @@ import { simpleParser } from 'mailparser';
 import { SMTPServer } from 'smtp-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createServer, loadConfig } from '../server.js';
+import { createServer, loadConfig, sentCopySkipped } from '../server.js';
 
 const require = createRequire(import.meta.url);
 const hoodiecrow = require('hoodiecrow-imap');
@@ -3551,6 +3551,7 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
     server.setCommandHandler('ID', (connection, parsed, data, callback) => {
       const list = parsed.attributes?.[0];
       ids.push(Array.isArray(list) ? list.map((a) => a?.value ?? null) : null);
+      connection.sentId = true;
       if (original) return original(connection, parsed, data, callback);
       connection.send({ tag: parsed.tag, command: 'OK', attributes: [{ type: 'TEXT', value: 'ID completed' }] }, 'ID', parsed, data);
       return callback();
@@ -3574,15 +3575,52 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
     }
   }
 
-  it('a server advertising ID receives exactly the name and the version', async () => {
+  /** An ID field list as an object, checking each field appears once (the list is pairs, in no set order). */
+  const idFields = (list) => {
+    const pairs = [];
+    for (let i = 0; i < list.length; i += 2) pairs.push([list[i], list[i + 1]]);
+    const fields = Object.fromEntries(pairs);
+    assert.equal(Object.keys(fields).length, pairs.length, `no field twice: ${JSON.stringify(list)}`);
+    return fields;
+  };
+
+  /** Like 163.com: SELECT and EXAMINE are refused on a connection that hasn't sent ID. */
+  const requireId = (command) => (server) => {
+    const original = server.getCommandHandler(command);
+    server.setCommandHandler(command, (connection, parsed, data, callback) => {
+      if (connection.sentId) return original(connection, parsed, data, callback);
+      connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'Unsafe Login. Please contact kefu@188.com for help' }] }, command, parsed, data);
+      return callback();
+    });
+  };
+
+  it('a server advertising ID receives exactly the name and the version, before any folder is opened', async () => {
     const { VERSION } = await import('../server.js');
     const ids = [];
-    await withServers(['ID', recordIds(ids)], {}, async (mcp) => {
+    await withServers(['ID', recordIds(ids), requireId('SELECT'), requireId('EXAMINE')], {}, async (mcp, port) => {
       const res = await call(mcp, 'list_folders');
       assert.ok(!res.error, res.error);
+      const listed = await call(mcp, 'list_emails', { folder: 'INBOX' });
+      assert.ok(!listed.error, listed.error);
+      await call(mcp, 'create_draft', { to: 'a@example.com', subject: 'identified', body: 'x' });
+      assert.ok((await call(mcp, 'list_drafts')).messages.some((m) => m.subject === 'identified'));
       assert.ok(ids.length >= 1, 'the client sent ID');
-      for (const sent of ids) assert.deepEqual(sent, ['name', 'imap-email-mcp', 'version', VERSION]);
+      for (const sent of ids) assert.deepEqual(idFields(sent), { name: 'imap-email-mcp', version: VERSION });
     });
+  });
+
+  it('a server that refuses SELECT before ID refuses a client that sends none', async () => {
+    // The fixture above, proven to refuse: without the ID plugin no client sends ID, so SELECT gets NO.
+    const imap = hoodiecrow({ storage: LAYOUTS.gmail.storage(), plugins: [...LAYOUTS.gmail.plugins, requireId('SELECT')] });
+    await new Promise((resolve) => imap.listen(0, '127.0.0.1', resolve));
+    const client = new ImapFlow({ host: '127.0.0.1', port: imap.address().port, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
+    try {
+      await client.connect();
+      await assert.rejects(client.mailboxOpen('INBOX'));
+    } finally {
+      await client.logout().catch(() => {});
+      await new Promise((resolve) => imap.close(resolve));
+    }
   });
 
   it('a server without ID gets no ID command', async () => {
@@ -3628,5 +3666,48 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
       const res = await call(mcp, 'send_email', { to: 'a@example.com', subject: 'forced', body: 'x' });
       assert.equal(res.sent_copy, `saved to "${LAYOUTS.gmail.sent}"`);
     }, { SMTP_SAVE_SENT: 'true' });
+  });
+
+  it('the Proton match: a one-field ID (sent again after LOGIN), any case, within the first 200 characters', async () => {
+    const cases = [
+      { id: { name: 'Proton Mail Bridge' }, skipped: true, twice: true },
+      { id: { name: 'PROTONMAIL BRIDGE', version: '1' }, skipped: true },
+      { id: { name: `${'x'.repeat(194)}proton`, version: '1' }, skipped: true },
+      { id: { name: `${'x'.repeat(195)}proton`, version: '1' }, skipped: false },
+      { id: { name: 'Dovecot (proto)', version: '1' }, skipped: false },
+      { skipped: false }, // ID advertised, answered NIL: serverInfo is {}
+    ];
+    for (const [i, c] of cases.entries()) {
+      const ids = [];
+      await withServers(['ID', recordIds(ids)], c.id ? { id: c.id } : {}, async (mcp) => {
+        const res = await call(mcp, 'send_email', { to: 'a@example.com', subject: `match ${i}`, body: 'x' });
+        assert.equal(res.sent, true, res.error);
+        assert.equal(res.sent_copy, c.skipped ? SKIPPED : `saved to "${LAYOUTS.gmail.sent}"`, `case ${i}`);
+        if (c.twice) assert.equal(ids.length, 2, 'ID again after LOGIN, as imapflow does for a one-field answer');
+        for (const sent of ids) assert.deepEqual(Object.keys(idFields(sent)).sort(), ['name', 'version']);
+      });
+    }
+  });
+
+  it('SMTP_SAVE_SENT=false reports its own reason for Proton too, and the SMTP host rule decides without a connection', async () => {
+    await withServers(['ID'], PROTON, async (mcp) => {
+      const res = await call(mcp, 'send_email', { to: 'a@example.com', subject: 'off', body: 'x' });
+      assert.equal(res.sent_copy, 'skipped (SMTP_SAVE_SENT=false)');
+      await call(mcp, 'create_draft', { to: 'a@example.com', subject: 'draft off', body: 'x' });
+      const uid = (await call(mcp, 'list_drafts')).messages.find((m) => m.subject === 'draft off').uid;
+      assert.equal((await call(mcp, 'send_draft', { uid })).sent_copy, 'skipped (SMTP_SAVE_SENT=false)');
+    }, { SMTP_SAVE_SENT: 'false' });
+    // The SMTP host can't be Gmail's in a test that sends, so the decision is checked on its own.
+    const config = (env) => loadConfig({ IMAP_HOST: 'imap.example.com', IMAP_USER: 'u', IMAP_PASSWORD: 'p', ...env });
+    const proton = { serverInfo: { name: 'Proton Mail Bridge' } };
+    assert.equal(sentCopySkipped(config({ SMTP_HOST: 'smtp.gmail.com' })), SKIPPED);
+    assert.equal(sentCopySkipped(config({ SMTP_HOST: 'smtp.office365.com' })), SKIPPED);
+    assert.equal(sentCopySkipped(config({ SMTP_HOST: 'smtp.gmail.com.example.net' })), null);
+    assert.equal(sentCopySkipped(config({ SMTP_HOST: 'smtp.gmail.com', SMTP_SAVE_SENT: 'true' })), null);
+    assert.equal(sentCopySkipped(config({ SMTP_SAVE_SENT: 'true' }), proton), null);
+    assert.equal(sentCopySkipped(config({}), proton), SKIPPED);
+    assert.equal(sentCopySkipped(config({})), null);
+    assert.equal(sentCopySkipped(config({}), { serverInfo: null }), null);
+    assert.equal(sentCopySkipped(config({}), { serverInfo: { name: ['proton'] } }), null);
   });
 });

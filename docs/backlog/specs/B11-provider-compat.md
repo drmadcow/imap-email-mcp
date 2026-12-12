@@ -53,3 +53,18 @@ Provider table rows: 163.com, Proton Mail Bridge.
   itself)`; with another name → the copy is saved.
 
 ## Review
+
+### B11 review (PR #13), step 1
+
+pi's review of `bfa2e9d`: no defect, eight nits.
+
+| Finding | Outcome |
+|---|---|
+| N1 `send_email`'s one-argument `sentCopySkipped(config)` reads as a missing argument | Fixed: a comment at the call (no connection yet, decide on the settings alone) and a `client = null` default |
+| N2 the Proton section promises the skip with no way out if Bridge doesn't name itself | Fixed: README says the skip relies on Bridge's ID and to set `SMTP_SAVE_SENT=false` if Sent shows each message twice |
+| N3 any ID name containing "proton" skips the copy | By design: the spec says "contains Proton"; anchoring the match is the owner's call. The only effect is no Sent copy on a server that names itself so |
+| N4 untested branches: one-field ID (sent again after LOGIN), NIL answer, the 200-character bound, case; the `SMTP_SAVE_SENT=false` and SMTP-host skips | Fixed: a test runs six server IDs (one-field Proton, upper case, "proton" ending at character 200 and at 201, "proto", NIL); another pins `skipped (SMTP_SAVE_SENT=false)` for `send_email` and `send_draft` on Proton, and the SMTP-host rule through the now exported `sentCopySkipped` |
+| N5 the ID test asserts the wire order of the fields | Fixed: the field list is compared as pairs (each once), not as a sequence |
+| N6 nothing shows ID goes before the first SELECT (163.com) | Fixed: the ID test's server refuses SELECT and EXAMINE on a connection that hasn't sent ID, as 163.com does, across `list_folders`, `list_emails`, `create_draft` and `list_drafts`; a second test proves that fixture refuses a client that sends no ID |
+| N7 one skip reason for two detection rules | By design: the spec names the string and the tests pin it |
+| N8 the 200 is a bare number | Fixed: `SERVER_ID_NAME_CHARS` |
