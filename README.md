@@ -123,14 +123,14 @@ Add to your config file:
 |----------|---------|-------------|
 | `IMAP_PORT` | `993` | IMAP port |
 | `IMAP_TLS` | `true` | Use TLS from the start (`false` = plain connection upgraded with STARTTLS, e.g. port 143) |
-| `IMAP_REQUIRE_TLS` | `true` | With `IMAP_TLS=false`: log in only after STARTTLS, so a server (or an attacker in between) that doesn't offer it gets an error, not your password. `false` allows a plain-text connection: only for a trusted local server. Only `true` or `false` (any other value stops the server at startup). No effect with `IMAP_TLS=true` |
+| `IMAP_REQUIRE_TLS` | `true` | With `IMAP_TLS=false`: log in only after STARTTLS, so a server (or an attacker in between) that doesn't offer it gets an error, not your password. `false` allows a plain-text connection: only for a trusted local server. Only `true` or `false`, in any case and with spaces around it allowed (` FALSE ` is `false`); any other value stops the server at startup. No effect with `IMAP_TLS=true` |
 | `IMAP_TLS_REJECT_UNAUTHORIZED` | `true` | Set `false` only for a server with a self-signed certificate |
 | `IMAP_CONNECTION_TIMEOUT` | `15000` | Milliseconds to wait for the IMAP server to connect (the 1.x name `IMAP_AUTH_TIMEOUT` still works) |
 | `IMAP_SOCKET_TIMEOUT` | `300000` | Milliseconds without any data before a stalled IMAP command is given up |
 | `SMTP_HOST` | Same as IMAP_HOST | SMTP server hostname |
 | `SMTP_PORT` | `465` | SMTP port |
 | `SMTP_SECURE` | `true` | Use TLS from the start (`false` = plain connection upgraded with STARTTLS, e.g. port 587) |
-| `SMTP_REQUIRE_TLS` | `true` | With `SMTP_SECURE=false`: authenticate and send only after STARTTLS, so a server that doesn't offer it gets an error, not your password or the message. `false` allows a plain-text connection: only for a trusted local server. Only `true` or `false` (any other value stops the server at startup). No effect with `SMTP_SECURE=true` |
+| `SMTP_REQUIRE_TLS` | `true` | With `SMTP_SECURE=false`: authenticate and send only after STARTTLS, so a server that doesn't offer it gets an error, not your password or the message. `false` allows a plain-text connection: only for a trusted local server. Only `true` or `false`, in any case and with spaces around it allowed (` FALSE ` is `false`); any other value stops the server at startup. No effect with `SMTP_SECURE=true` |
 | `SMTP_USER` / `SMTP_PASSWORD` | IMAP values | SMTP login, if different |
 | `SMTP_PASSWORD_CREDENTIAL` | none | Instead of `SMTP_PASSWORD`: the name of a stored credential, as for `IMAP_PASSWORD_CREDENTIAL`. Without either, SMTP uses the IMAP password. Setting both is a startup error |
 | `SMTP_TLS_REJECT_UNAUTHORIZED` | `true` | Set `false` only for an SMTP server with a self-signed certificate |

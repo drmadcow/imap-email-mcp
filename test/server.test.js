@@ -2289,7 +2289,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
       const mcp = await connectMcp(tlsEnv(envFor(port)));
       try {
         const res = await call(mcp, 'list_folders');
-        assert.match(res.error, /^Error: STARTTLS with the IMAP server failed \(.+\), so the password was not sent\. Use IMAP_TLS=true/);
+        assert.match(res.error, /^Error: STARTTLS with the IMAP server failed \(.+\), so the password was not sent\. If the server uses a self-signed certificate you trust \(a local bridge, say\), set IMAP_TLS_REJECT_UNAUTHORIZED=false; otherwise check its name and certificate\.$/);
         assert.doesNotMatch(res.error, /testpass/);
         assert.deepEqual(logins, [], 'the server never saw LOGIN');
       } finally {
@@ -2384,7 +2384,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
   it('SMTP: a STARTTLS that fails (an untrusted certificate) stops before AUTH, naming the setting', async () => {
     await sendWith({ starttls: true }, {}, (res, smtp) => {
       // smtp-server's built-in certificate is self-signed (and has expired): untrusted either way
-      assert.match(res.error, /^Error: STARTTLS with the SMTP server failed \(.*certificate.*\), so neither the password nor the message was sent\. Use SMTP_SECURE=true/);
+      assert.match(res.error, /^Error: STARTTLS with the SMTP server failed \(.*certificate.*\), so neither the password nor the message was sent\. If the server uses a self-signed certificate you trust \(a local bridge, say\), set SMTP_TLS_REJECT_UNAUTHORIZED=false; otherwise check its name and certificate\.$/);
       assert.doesNotMatch(res.error, /testpass/);
       assert.deepEqual(smtp.auths, []);
       assert.equal(smtp.received.length, 0);
@@ -2400,6 +2400,7 @@ describe('STARTTLS required (IMAP_REQUIRE_TLS, SMTP_REQUIRE_TLS)', () => {
       const res = await call(mcp, 'send_email', { to: 'friend@example.com', subject: 'tls', body: 'hello' });
       assert.ok(res.error, 'the send fails');
       assert.doesNotMatch(res.error, /STARTTLS/, 'a refused connection is not called a STARTTLS failure');
+      assert.match(res.error, /ECONNREFUSED/, "the connection's own error");
       assert.doesNotMatch(res.error, /testpass/);
     } finally {
       await mcp.close();

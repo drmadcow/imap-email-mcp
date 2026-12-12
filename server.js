@@ -386,6 +386,17 @@ function searchText(args, key) {
 // IMAP helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Node's codes for a certificate that failed verification. Verification happens only in a TLS handshake, and with
+ * IMAP_TLS=false or SMTP_SECURE=false the only handshake is the STARTTLS upgrade, before the password is sent.
+ */
+const TLS_CERT_ERROR =
+  /^(CERT_|UNABLE_TO_|DEPTH_ZERO_SELF_SIGNED_CERT$|SELF_SIGNED_CERT_IN_CHAIN$|INVALID_CA$|HOSTNAME_MISMATCH$|ERR_TLS_CERT_ALTNAME_INVALID$)/;
+
+/** The advice after a STARTTLS whose certificate failed verification: the setting for a certificate you trust. */
+const certificateAdvice = (prefix) =>
+  `If the server uses a self-signed certificate you trust (a local bridge, say), set ${prefix}_TLS_REJECT_UNAUTHORIZED=false; otherwise check its name and certificate.`;
+
 /** IMAP_REQUIRE_TLS's advice, after a refused STARTTLS. */
 const IMAP_TLS_ADVICE = 'Use IMAP_TLS=true (port 993), or set IMAP_REQUIRE_TLS=false only for a trusted local server.';
 
@@ -399,7 +410,8 @@ function imapTlsError(client, err) {
   if (!client.capabilities?.has('STARTTLS')) {
     return new Error(`The IMAP server did not offer STARTTLS, so the password was not sent. ${IMAP_TLS_ADVICE}`);
   }
-  return new Error(`STARTTLS with the IMAP server failed (${err.message}), so the password was not sent. ${IMAP_TLS_ADVICE}`);
+  const advice = TLS_CERT_ERROR.test(String(err.code ?? '')) ? certificateAdvice('IMAP') : IMAP_TLS_ADVICE;
+  return new Error(`STARTTLS with the IMAP server failed (${err.message}), so the password was not sent. ${advice}`);
 }
 
 async function withImap(config, fn) {
@@ -2144,12 +2156,6 @@ function smtpTransport(config) {
 /** SMTP_REQUIRE_TLS's advice, after a refused STARTTLS. */
 const SMTP_TLS_ADVICE = 'Use SMTP_SECURE=true (port 465), or set SMTP_REQUIRE_TLS=false only for a trusted local server.';
 
-/**
- * Node's codes for a certificate that failed verification. Verification happens only in a TLS handshake, and with
- * SMTP_SECURE=false the only handshake is the STARTTLS upgrade, before AUTH.
- */
-const TLS_CERT_ERROR =
-  /^(CERT_|UNABLE_TO_|DEPTH_ZERO_SELF_SIGNED_CERT$|SELF_SIGNED_CERT_IN_CHAIN$|INVALID_CA$|HOSTNAME_MISMATCH$|ERR_TLS_CERT_ALTNAME_INVALID$)/;
 
 /**
  * sendMail, with a failed required STARTTLS reported naming the setting: ETLS (which nodemailer raises only while
@@ -2161,13 +2167,14 @@ async function smtpSend(config, transporter, mail) {
   try {
     return await transporter.sendMail(mail);
   } catch (err) {
-    const certificate = err?.code === 'ESOCKET' && TLS_CERT_ERROR.test(String(err.originalCode ?? ''));
+    // nodemailer reports a socket error during the upgrade as ESOCKET on the connection (command CONN).
+    const certificate = err?.code === 'ESOCKET' && err.command === 'CONN' && TLS_CERT_ERROR.test(String(err.originalCode ?? ''));
     if (!smtpRequiresStartTls(config) || (err?.code !== 'ETLS' && !certificate)) throw err;
     const refused = err.code === 'ETLS' && err.command === 'STARTTLS' && typeof err.response === 'string' && err.response !== '';
     throw new Error(
       refused
         ? `The SMTP server did not offer STARTTLS, so neither the password nor the message was sent. ${SMTP_TLS_ADVICE}`
-        : `STARTTLS with the SMTP server failed (${err.message}), so neither the password nor the message was sent. ${SMTP_TLS_ADVICE}`
+        : `STARTTLS with the SMTP server failed (${err.message}), so neither the password nor the message was sent. ${certificate ? certificateAdvice('SMTP') : SMTP_TLS_ADVICE}`
     );
   }
 }
