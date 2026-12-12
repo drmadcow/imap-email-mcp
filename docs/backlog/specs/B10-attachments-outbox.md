@@ -98,3 +98,26 @@ Checked against `b9-attachment-download` (fab813b). No open question for the own
   symbolic links need a privilege on Windows, so that case runs where one can be made (junctions run everywhere).
 
 ## Review
+
+### B10 review (PR #11), step 2
+
+pi's review of `feb9728` found no defect and twelve nits (N1-N12); our own read added three defects (R1-R3). Each was
+checked against the code first.
+
+| Finding | Outcome |
+|---|---|
+| R1 (own) On Windows a short 8.3 name reached a hidden file: `B10HID~1` attached `outbox/.b10hidden`, past the leading-dot rule | Fixed: the real name (`basename` of the real path) must pass `outboxNameProblem` too ("is another name for ..."); the neighbouring case, a short name or case variant of an allowed file, is attached under its real name. Test: second name / 8.3 (runs where 8.3 names exist) |
+| R2 (own) A file written to between the `fstat` and the read was attached grown or cut short (half-written) | Fixed: read into one buffer of the checked size plus a byte; any other length is "changed while it was being read". Test: removed between check and open, grown, cut |
+| R3 (own) A kept text attachment lost its charset (mailparser's `contentType` has none), so a Latin-1 file came back as unlabelled text | Fixed with N8: the part's declared type and its `charset` are kept. Test: kept parts of every kind |
+| N1 a file held twice (chunks, then concat); `send_email` builds the message a third time for the size check | Fixed the double hold (one buffer, `readHandle`). The extra build is by design: the bound must measure the encoded message (an estimate could let one over 25 MiB through), and it is transient and bounded |
+| N2 `readSync`'s fifth argument is a stride | Wrong: it is the file position (`fd, buffer, offset, length, position`), so the old call was right; the rewrite says so in a comment |
+| N3 `send_draft` measures the stored draft, which IMAP grows | Wrong: APPEND stores the literal as given (RFC 3501 6.3.11), so `send_draft` measures the very bytes `create_draft`/`update_draft` checked, with the same `> MAX_SEND_BYTES` |
+| N4 some names `list_attachments` shows can't be attached | Fixed: the tool description and README name them |
+| N5 README name rule shorter than the code's | Fixed: lone surrogates, `.`/`..`, the NFKC forms |
+| N6 invisible (Cf) characters accepted | By design: outbox/ names are the owner's own files, not normalised; the identity check catches the same file twice |
+| N7 a list or `[]` left the HTML pointing at a removed `cid:` image | Fixed: an image the HTML (as saved) shows stays with it and is listed in `kept_attachments`; a new HTML without it drops it. Test: list, `[]`, new HTML |
+| N8 kept type re-detected by mailparser from the filename | Fixed: the part's declared type is kept (with R3's charset) |
+| N9 untested kept branches and the open-ENOENT arm, 0-byte file | Fixed: tests for unnamed, inline without Content-ID, RFC 2231 name, empty part; removed before open; an empty outbox file |
+| N10 the 100 MiB ceiling doesn't apply to attaching | Fixed: README row, `.env.example`, and the tool description shows the cap that applies |
+| N11 a second name for one file was read before the refusal | Fixed: the file id is checked on the handle before the read. Test: hook sees one read |
+| N12 `refused()` could throw a TypeError | Fixed (`res.error ?? ''`) |

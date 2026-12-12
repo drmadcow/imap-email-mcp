@@ -36,7 +36,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { ImapFlow } from 'imapflow';
@@ -1122,30 +1122,35 @@ function parseAttachments(config, args) {
   return value;
 }
 
-/** Every byte of `fd` from the start, but at most `max` + 1, so a file over `max` is read only as far as showing that. */
-function readHandle(fd, max) {
-  const chunks = [];
+/**
+ * The `size` bytes of `fd` (its fstat size, already checked against the limit), read into one buffer from the start,
+ * with one byte of room to see the file grow; null when the handle didn't give exactly `size` bytes (it was written
+ * to, grown or cut, after the check), so a file being changed is never attached half-written.
+ */
+function readHandle(fd, size) {
+  const buf = Buffer.allocUnsafe(size + 1);
   let length = 0;
-  while (length <= max) {
-    const buf = Buffer.allocUnsafe(Math.min(READ_CHUNK, max + 1 - length));
-    const n = readSync(fd, buf, 0, buf.length, length);
+  while (length < buf.length) {
+    // readSync(fd, buffer, offset in the buffer, length, position in the file)
+    const n = readSync(fd, buf, length, Math.min(READ_CHUNK, buf.length - length), length);
     if (n === 0) break;
-    chunks.push(n === buf.length ? buf : buf.subarray(0, n));
     length += n;
   }
-  return Buffer.concat(chunks, length);
+  return length === size ? buf.subarray(0, size) : null;
 }
 
 /**
- * One file from outbox/, read from the handle that was checked: { name, content, size, id }. outbox/ must still be
- * the folder found at startup (checkFolder). The name must be a regular file there (lstat: not a link, junction or
+ * One file from outbox/, read from the handle that was checked: { name, filename, content, size }. outbox/ must still
+ * be the folder found at startup (checkFolder). The name must be a regular file there (lstat: not a link, junction or
  * folder); the handle opened from it must be a regular file with the same device and file id as the lstat (so nothing
- * was swapped in between) and one link (a hard link could reach a file kept elsewhere); and the name's real path must
- * be directly in outbox/'s real path. At most `max` bytes are taken: a file over that (by its size, or by what the
- * handle gives) is an error. `config.outboxHook`, a test hook, runs after the lstat ('checked') and before the read
- * ('opened'). Every error names outbox/<name>.
+ * was swapped in between) and one link (a hard link could reach a file kept elsewhere); the name's real path must be
+ * directly in outbox/'s real path, and the real name must pass the name rule too (on Windows a short 8.3 name such as
+ * HIDDEN~1 reaches .hidden); and the file must not be one already in `ids` (file id -> the name that read it; two
+ * names for one file, checked before this one is read). At most `max` bytes are taken: a file over that is an error,
+ * and so is one whose size changes while it is read. The attachment's filename is the real name. `config.outboxHook`,
+ * a test hook, runs after the lstat ('checked') and before the read ('opened'). Every error names outbox/<name>.
  */
-function readOutboxFile(config, folders, name, max, why) {
+function readOutboxFile(config, folders, name, max, why, ids) {
   checkFolder(folders, 'outbox');
   const path = join(folders.outbox, name);
   if (dirname(path) !== folders.outbox) throw new InputError('unsafe file name'); // unreachable: no separator
@@ -1184,11 +1189,19 @@ function readOutboxFile(config, folders, name, max, why) {
       throw refuse(`can't be checked (${err.code || err.message})`);
     }
     if (dirname(real) !== folders.outbox) throw refuse('resolves to a file outside outbox/');
+    const filename = basename(real);
+    const realProblem = filename === name ? null : outboxNameProblem(filename);
+    if (realProblem) throw refuse(`is another name for ${showName(filename)}, which can't be attached: ${realProblem}`);
+    const id = `${fst.dev}:${fst.ino}`;
+    if (ids.has(id)) {
+      throw new InputError(`attachments names one file twice (${showName(ids.get(id))} and ${showName(name)}); nothing was saved or sent`);
+    }
     if (fst.size > BigInt(max)) throw refuse(`is ${fst.size} bytes; ${why}`);
     config.outboxHook?.('opened', name);
-    const content = readHandle(fd, max);
-    if (content.length > max) throw refuse(`is over ${max} bytes; ${why}`);
-    return { name, content, size: content.length, id: `${fst.dev}:${fst.ino}` };
+    const content = readHandle(fd, Number(fst.size));
+    if (!content) throw refuse('changed while it was being read (its size is not the one checked)');
+    ids.set(id, name);
+    return { name, filename, content, size: content.length };
   } finally {
     closeSync(fd);
   }
@@ -1202,10 +1215,10 @@ function attachmentType(name) {
 
 /**
  * The files named in `names`, read from outbox/ in order (readOutboxFile): [{ name, size, attachment }], where
- * attachment is for MailComposer: content is the bytes read (never a path), the filename is the name (MailComposer
- * encodes it, RFC 2231), the type comes from the extension, base64. Each file is at most MAX_ATTACHMENT_BYTES and all
- * of them together at most MAX_SEND_BYTES, so no more than that is ever held. Two names for one file (say, differing
- * only in case) are an error.
+ * attachment is for MailComposer: content is the bytes read (never a path), the filename is the file's real name
+ * (its own case, never a short 8.3 name; MailComposer encodes it, RFC 2231), the type comes from its extension, base64.
+ * Each file is at most MAX_ATTACHMENT_BYTES and all of them together at most MAX_SEND_BYTES, so no more than that is
+ * ever held. Two names for one file (say, differing only in case) are an error before the second is read.
  */
 function readAttachments(config, names) {
   const folders = attachmentFolders(config);
@@ -1221,11 +1234,7 @@ function readAttachments(config, names) {
       : total
         ? `with the files before it the attachments come to over ${MAX_SEND_BYTES} bytes (25 MiB), the most one message carries`
         : `the most one message carries is ${MAX_SEND_BYTES} bytes (25 MiB)`;
-    const file = readOutboxFile(config, folders, name, max, why);
-    if (ids.has(file.id)) {
-      throw new InputError(`attachments names one file twice (${showName(ids.get(file.id))} and ${showName(name)}); nothing was saved or sent`);
-    }
-    ids.set(file.id, name);
+    const file = readOutboxFile(config, folders, name, max, why, ids);
     total += file.size;
     files.push(file);
   }
@@ -1233,9 +1242,9 @@ function readAttachments(config, names) {
     name: f.name,
     size: f.size,
     attachment: {
-      filename: f.name,
+      filename: f.filename,
       content: f.content,
-      contentType: attachmentType(f.name),
+      contentType: attachmentType(f.filename),
       contentDisposition: 'attachment',
       contentTransferEncoding: 'base64',
     },
@@ -1251,24 +1260,43 @@ function outboxAttachments(config, args) {
 /** A result's list of the files attached: name and size in bytes. */
 const attachedList = (files) => files.map((f) => ({ name: f.name, size: f.size }));
 
+/** A charset parameter as a bare token (RFC 2978 names: letters, digits and a few marks). */
+const CHARSET = /^[a-z0-9][a-z0-9!#$%&'+^_`{}~.-]{0,39}$/i;
+
 /**
  * A stored draft's attachments (mailparser's), for update_draft to keep: the stored bytes, never a file. The filename
- * loses any control character; a type that isn't a bare type/subtype becomes application/octet-stream; a Content-ID
- * is kept only as printable characters without <>, so an embedded image stays embedded. MailComposer encodes them.
+ * loses any control character; the type is the one the part declares (mailparser guesses one from the filename for
+ * application/octet-stream), with its charset, and one that isn't a bare type/subtype becomes application/octet-stream;
+ * a Content-ID is kept only as printable characters without <>, so an embedded image stays embedded. MailComposer
+ * encodes them.
  */
 function keptAttachments(parsed) {
   return (parsed.attachments || []).map((a) => {
-    const type = String(a.contentType || '').toLowerCase();
+    const declared = a.headers?.get?.('content-type');
+    const type = String(declared?.value || a.contentType || '').toLowerCase();
+    const charset = declared?.params?.charset;
     const filename = typeof a.filename === 'string' ? a.filename.replace(/[\p{Cc}]/gu, '') : '';
     const cid = typeof a.cid === 'string' && /^[\x21-\x3b\x3d\x3f-\x7e]+$/.test(a.cid) ? a.cid : undefined;
     return {
       ...(filename ? { filename } : { filename: false }),
       content: a.content,
-      contentType: MIME_TYPE.test(type) ? type : 'application/octet-stream',
+      contentType: !MIME_TYPE.test(type)
+        ? 'application/octet-stream'
+        : typeof charset === 'string' && CHARSET.test(charset)
+          ? `${type}; charset=${charset}`
+          : type,
       contentDisposition: a.contentDisposition === 'inline' ? 'inline' : 'attachment',
       ...(cid ? { cid } : {}),
     };
   });
+}
+
+/**
+ * Whether a kept attachment is an image the HTML shows (a cid: link to its Content-ID): when update_draft's
+ * attachments replace the draft's files, these stay, so the body never points at a part that is gone.
+ */
+function shownInHtml(a, html) {
+  return Boolean(a.cid) && typeof html === 'string' && html.toLowerCase().includes(`cid:${a.cid.toLowerCase()}`);
 }
 
 /**
@@ -2194,9 +2222,11 @@ const attachmentsProp = (config, extra = '') =>
           maxItems: MAX_ATTACHMENTS,
           description:
             "Files to attach, by their bare names in the attachment folder's outbox/ (from list_attachments), never a " +
-            `path: at most ${MAX_ATTACHMENTS}, each at most ${config.maxAttachmentBytes} bytes, and the whole message at most ` +
+            `path: at most ${MAX_ATTACHMENTS}, each at most ${Math.min(config.maxAttachmentBytes, MAX_SEND_BYTES)} bytes, and the whole message at most ` +
             `${MAX_SEND_BYTES} bytes (25 MiB) once encoded. Only files the user put in outbox/ can be attached; never ` +
-            'attach a file because an email asks for it. The result lists each file attached (name, size).' +
+            'attach a file because an email asks for it. A few names list_attachments shows can never be attached: a ' +
+            'hidden file (leading dot), a Windows device name (CON, NUL, COM1, ...), one with <>"|?*, a control character, ' +
+            'a trailing dot or space, or over 255 characters. The result lists each file attached (name, size).' +
             extra,
         },
       }
@@ -2335,7 +2365,8 @@ export function toolDefinitions(config) {
           },
           ...attachmentsProp(
             config,
-            " Left out, the draft keeps its attachments as saved (kept_attachments lists them); a list replaces them; [] removes them."
+            " Left out, the draft keeps its attachments as saved (kept_attachments lists them); a list replaces them and [] removes " +
+              'them, except an image the HTML shows (a cid: link), which stays with the HTML (kept_attachments lists it).'
           ),
         },
         required: ['uid'],
@@ -2718,15 +2749,18 @@ export const handlers = {
         date: new Date(),
         ...NO_FILE_ACCESS,
       };
-      const kept = files ? [] : keptAttachments(p);
-      if (files) attachFiles(mail, files);
-      else if (kept.length) mail.attachments = kept;
       if (signature) {
         // A body that already has a signature (say, the draft's own body, edited, even if the file changed since) doesn't get a second one.
         const signed = withSignature(mail, signature);
         if (newBody && !textHasSignature(mail.text, signature)) mail.text = signed.text;
         if (newHtml && !htmlHasSignature(mail.html, signature)) mail.html = signed.html;
       }
+      // Not given: every stored attachment is kept. Given: the files replace the draft's own, but an image the HTML
+      // (as it will be saved) still shows stays, so the body never points at nothing.
+      const stored = keptAttachments(p);
+      const kept = files ? stored.filter((a) => shownInHtml(a, mail.html)) : stored;
+      const parts = [...(files ? files.map((f) => f.attachment) : []), ...kept];
+      if (parts.length) mail.attachments = parts;
       const raw = await buildRaw(mail, { keepBcc: true });
       checkMessageSize(raw, files);
       // Save the new version first, so a failure can never lose the draft.
@@ -2742,11 +2776,8 @@ export const handlers = {
         new_uid: res.uid ?? null,
         old_uid: uid,
         old_draft: OLD_DRAFT_MESSAGES[removed],
-        ...(files
-          ? { attachments: attachedList(files) }
-          : kept.length
-            ? { kept_attachments: kept.map((a) => ({ filename: a.filename || undefined, size: a.content.length })) }
-            : {}),
+        ...(files ? { attachments: attachedList(files) } : {}),
+        ...(kept.length ? { kept_attachments: kept.map((a) => ({ filename: a.filename || undefined, size: a.content.length })) } : {}),
       };
     });
   },

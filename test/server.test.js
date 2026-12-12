@@ -5,7 +5,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -3103,6 +3103,64 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.ok(!stored.raw.includes('data:image'), 'not turned into a data: URL');
     });
 
+    it('update_draft: a list or [] keeps the image the HTML shows, and a new HTML without it drops it', async () => {
+      const related =
+        'Content-Type: multipart/related; boundary="RR"\r\n\r\n--RR\r\nContent-Type: text/html\r\n\r\n<p>logo <img src="cid:logo2"></p>\r\n' +
+        '--RR\r\nContent-Type: image/png\r\nContent-ID: <logo2>\r\nContent-Disposition: inline; filename="logo.png"\r\n' +
+        'Content-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n--RR--';
+      await appendRaw(port, L.drafts, 'From: me@example.com\r\nTo: x@example.com\r\nSubject: b10 shown\r\n' + mime('mixed', [related, filePart('old.pdf', 'OLD-PDF', 'application/pdf')]));
+      const parts = async (subject) => (await attachmentsOf((await draft(subject)).raw)).map((a) => [a.filename, a.content.toString('base64')]).sort();
+      const replaced = await call(mcp, 'update_draft', { uid: await draftUid('b10 shown'), subject: 'b10 shown 2', attachments: ['notes.txt'] });
+      assert.deepEqual(replaced.attachments, [{ name: 'notes.txt', size: 20 }], JSON.stringify(replaced));
+      assert.deepEqual(replaced.kept_attachments, [{ filename: 'logo.png', size: 6 }]);
+      assert.deepEqual(await parts('b10 shown 2'), [['logo.png', 'iVBORw0K'], ['notes.txt', Buffer.from(OUTBOX_FILES[1][1]).toString('base64')]]);
+      const shown = await call(mcp, 'get_draft', { uid: await draftUid('b10 shown 2') });
+      assert.equal(shown.attachments.find((a) => a.filename === 'logo.png')?.embedded, true, 'still embedded');
+
+      const removed = await call(mcp, 'update_draft', { uid: await draftUid('b10 shown 2'), subject: 'b10 shown 3', attachments: [] });
+      assert.deepEqual(removed.attachments, []);
+      assert.deepEqual(removed.kept_attachments, [{ filename: 'logo.png', size: 6 }]);
+      assert.deepEqual(await parts('b10 shown 3'), [['logo.png', 'iVBORw0K']]);
+      assert.match((await draft('b10 shown 3')).raw, /cid:logo2/);
+
+      const newHtml = await call(mcp, 'update_draft', { uid: await draftUid('b10 shown 3'), subject: 'b10 shown 4', html: '<p>no logo</p>', signature: false, attachments: [] });
+      assert.deepEqual(newHtml.attachments, []);
+      assert.equal(newHtml.kept_attachments, undefined);
+      assert.deepEqual(await parts('b10 shown 4'), []);
+    });
+
+    it('update_draft keeps each stored part with the type and charset it declares, also unnamed, inline, encoded-name and empty ones', async () => {
+      const latin = Buffer.from('caf\u00e9', 'latin1');
+      const part = (headers, content) => `${headers}\r\nContent-Transfer-Encoding: base64\r\n\r\n${Buffer.from(content).toString('base64')}`;
+      const raw =
+        'From: me@example.com\r\nTo: x@example.com\r\nSubject: b10 kinds\r\n' +
+        mime('mixed', [
+          'Content-Type: text/plain; charset=utf-8\r\n\r\nthe body',
+          part('Content-Type: text/plain; charset=iso-8859-1\r\nContent-Disposition: attachment; filename="latin.txt"', latin),
+          filePart('photo.jpg', 'NOT A JPEG'),
+          filePart(null, 'NO NAME', 'application/pdf'),
+          part('Content-Type: image/gif\r\nContent-Disposition: inline', 'GIF89a'),
+          part("Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''r%C3%A9sum%C3%A9%20%E2%9C%93.bin", 'R'),
+          filePart('empty.bin', ''),
+        ]);
+      await appendRaw(port, L.drafts, raw);
+      const res = await call(mcp, 'update_draft', { uid: await draftUid('b10 kinds'), subject: 'b10 kinds 2' });
+      assert.equal(res.updated, true, JSON.stringify(res));
+      const stored = (await simpleParser((await draft('b10 kinds 2')).raw)).attachments.map((a) => {
+        const type = a.headers.get('content-type');
+        return [a.filename, type.value, type.params.charset, a.contentDisposition, a.content.toString('latin1')];
+      });
+      assert.deepEqual(stored, [
+        ['latin.txt', 'text/plain', 'iso-8859-1', 'attachment', 'caf\u00e9'],
+        ['photo.jpg', 'application/octet-stream', undefined, 'attachment', 'NOT A JPEG'],
+        [undefined, 'application/pdf', undefined, 'attachment', 'NO NAME'],
+        [undefined, 'image/gif', undefined, 'inline', 'GIF89a'],
+        ['r\u00e9sum\u00e9 \u2713.bin', 'application/octet-stream', undefined, 'attachment', 'R'],
+        ['empty.bin', 'application/octet-stream', undefined, 'attachment', ''],
+      ]);
+      assert.equal((await simpleParser((await draft('b10 kinds 2')).raw)).text.trim(), 'the body');
+    });
+
     it('send_draft sends the attachments as saved, reading no file, and refuses attachments', async () => {
       writeFileSync(join(outbox, 'send.bin'), 'AS SAVED');
       await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 send draft', body: 'x', attachments: ['send.bin'] });
@@ -3162,7 +3220,8 @@ describe('attachments: what is never attached (B10)', () => {
       const args = tool === 'update_draft' ? { uid: 1, subject: 'no', attachments } : { to: 'r@example.com', subject: 'no', body: 'x', attachments };
       const res = await call(mcp, tool, args);
       assert.match(res.error ?? JSON.stringify(res), pattern, `${tool} ${JSON.stringify(attachments)}`);
-      assert.ok(!res.error.includes(root.base) && !res.error.includes('TOP SECRET'), res.error);
+      const error = res.error ?? '';
+      assert.ok(!error.includes(root.base) && !error.includes('TOP SECRET'), error);
     }
     assert.equal(await drafts(), draftsBefore, 'nothing saved');
     assert.equal(smtp.received.length, sentBefore, 'nothing sent');
@@ -3360,6 +3419,71 @@ describe('attachments: limits of a whole message, swaps and the read (B10)', () 
       assert.deepEqual((await attachmentsOf(smtp.received.at(-1).raw)).map((a) => a.content.toString()), ['CHECKED CONTENT']);
       const copy = (await inspect(port, LAYOUTS.gmail.sent)).find((m) => m.parsed.subject === 'replaced');
       assert.deepEqual((await attachmentsOf(copy.raw)).map((a) => a.content.toString()), ['CHECKED CONTENT']);
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('a file removed between the check and the open, or changed while it is read, is refused; an empty file is attached', async () => {
+    let s;
+    let mode;
+    const hook = (stage, name) => {
+      if (mode === 'remove' && stage === 'checked') rmSync(join(s.outbox, name));
+      if (mode === 'grow' && stage === 'opened') appendFileSync(join(s.outbox, name), ' AND MORE');
+      if (mode === 'cut' && stage === 'opened') truncateSync(join(s.outbox, name), 2);
+    };
+    s = setup({ 'gone.txt': 'x', 'grow.txt': 'GROWING', 'cut.txt': 'CUT ME', 'empty.txt': '' }, { hook });
+    const mcp = await connectConfig(s.config);
+    try {
+      const sent = smtp.received.length;
+      mode = 'remove';
+      assert.equal((await call(mcp, 'send_email', { to: 'r@example.com', subject: 'b10 change', body: 'x', attachments: ['gone.txt'] })).error, 'Error: outbox/gone.txt does not exist (see list_attachments); nothing was saved or sent');
+      for (const name of ['grow.txt', 'cut.txt']) {
+        mode = name === 'grow.txt' ? 'grow' : 'cut';
+        const res = await call(mcp, 'send_email', { to: 'r@example.com', subject: 'b10 change', body: 'x', attachments: [name] });
+        assert.equal(res.error, `Error: outbox/${name} changed while it was being read (its size is not the one checked); nothing was saved or sent`, JSON.stringify(res));
+      }
+      assert.equal(smtp.received.length, sent, 'nothing sent');
+      mode = undefined;
+      const empty = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 empty', body: 'x', attachments: ['empty.txt'] });
+      assert.deepEqual(empty.attachments, [{ name: 'empty.txt', size: 0 }], JSON.stringify(empty));
+      const saved = (await inspect(port, LAYOUTS.gmail.drafts)).find((m) => m.parsed.subject === 'b10 empty');
+      assert.deepEqual((await attachmentsOf(saved.raw)).map((a) => [a.filename, a.content.length]), [['empty.txt', 0]]);
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('a second name for one file is refused before it is read; a short 8.3 name is checked by the real name', async () => {
+    const opened = [];
+    const s = setup({ 'ok.txt': 'fine', '.b10hidden': 'HIDDEN', 'averylongname.txt': 'LONG' }, { hook: (stage, name) => stage === 'opened' && opened.push(name) });
+    const mcp = await connectConfig(s.config);
+    try {
+      const twice = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 twice', body: 'x', attachments: ['ok.txt', 'OK.TXT'] });
+      if (existsSync(join(s.outbox, 'OK.TXT'))) {
+        assert.equal(twice.error, 'Error: attachments names one file twice ("ok.txt" and "OK.TXT"); nothing was saved or sent');
+        assert.deepEqual(opened, ['ok.txt'], 'the second name is never read');
+        // Attached by a case variant: under the file's own name
+        const variant = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 variant', body: 'x', attachments: ['OK.TXT'] });
+        assert.deepEqual(variant.attachments, [{ name: 'OK.TXT', size: 4 }]);
+        const saved = (await inspect(port, LAYOUTS.gmail.drafts)).find((m) => m.parsed.subject === 'b10 variant');
+        assert.deepEqual((await attachmentsOf(saved.raw)).map((a) => a.filename), ['ok.txt']);
+      } else {
+        assert.match(twice.error, /^Error: outbox\/OK\.TXT does not exist/);
+      }
+      // Windows makes short names where 8.3 names are on: .b10hidden is B10HID~1, averylongname.txt is AVERYL~1.TXT
+      const hidden = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 short', body: 'x', attachments: ['B10HID~1'] });
+      const long = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 short', body: 'x', attachments: ['AVERYL~1.TXT'] });
+      if (existsSync(join(s.outbox, 'B10HID~1'))) {
+        assert.equal(hidden.error, 'Error: outbox/B10HID~1 is another name for ".b10hidden", which can\'t be attached: it starts with a dot (hidden files are never attached); nothing was saved or sent');
+        assert.deepEqual(long.attachments, [{ name: 'AVERYL~1.TXT', size: 4 }], JSON.stringify(long));
+        const saved = (await inspect(port, LAYOUTS.gmail.drafts)).find((m) => m.parsed.subject === 'b10 short');
+        assert.deepEqual((await attachmentsOf(saved.raw)).map((a) => [a.filename, a.content.toString()]), [['averylongname.txt', 'LONG']]);
+      } else {
+        assert.match(hidden.error, /^Error: outbox\/B10HID~1 does not exist/);
+        assert.match(long.error, /^Error: outbox\/AVERYL~1\.TXT does not exist/);
+      }
+      assert.ok(!(await inspect(port, LAYOUTS.gmail.drafts)).some((m) => m.raw.includes('HIDDEN') || m.raw.includes(Buffer.from('HIDDEN').toString('base64'))));
     } finally {
       await mcp.close();
     }
