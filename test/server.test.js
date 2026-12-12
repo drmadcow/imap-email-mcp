@@ -5,7 +5,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -2962,5 +2962,444 @@ describe('attachment folder: startup and changes after it (B9)', () => {
     assert.equal(code, 0, stderr);
     assert.match(stderr, /running on stdio \(enabled: attachments\)/);
     assert.deepEqual(tree(r.dir), ['outbox', 'received']);
+  });
+});
+
+// B10: attachments from outbox/ on create_draft, update_draft and send_email. Folders as in B9 (attachmentRoot).
+/** Every byte value, twice: a binary file whose bytes must all survive. */
+const BINARY = Buffer.from(Array.from({ length: 512 }, (_, i) => i % 256));
+/** The outbox files attached in both layouts: name, content and the type each must carry. */
+const OUTBOX_FILES = [
+  ['report.pdf', BINARY, 'application/pdf'],
+  ['notes.txt', 'plain notes\r\nline 2\n', 'text/plain'],
+  ['Résumé 2026 – final.docx', 'docx bytes', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  ['noext', 'no extension', 'application/octet-stream'],
+  ['mail.eml', 'Subject: inner\r\n\r\ninner body', 'application/octet-stream'],
+  ['semi;colon = x.txt', 'params', 'text/plain'],
+];
+/** A raw message's attachments as mailparser reads them, each with the type its part declares (mailparser guesses one from the name for application/octet-stream). */
+async function attachmentsOf(raw) {
+  return (await simpleParser(raw)).attachments.map((a) => ({ filename: a.filename, contentType: a.headers.get('content-type')?.value, content: a.content }));
+}
+/** The B10 tests' send settings for a capturing SMTP server. */
+const sendEnv = (smtp) => ({ ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false', SMTP_SAVE_SENT: 'true' });
+/** An MCP client on `config` as built (so a test can set config.outboxHook). */
+async function connectConfig(config) {
+  const server = createServer(config);
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  return client;
+}
+
+for (const layout of Object.keys(LAYOUTS)) {
+  const L = LAYOUTS[layout];
+  describe(`${layout} layout: attachments from outbox/ (B10)`, () => {
+    let imap;
+    let port;
+    let smtp;
+    let mcp;
+    let root;
+    let outbox;
+    const draft = async (subject) => (await inspect(port, L.drafts)).find((m) => m.parsed.subject === subject);
+    const draftUid = async (subject) => (await draft(subject))?.uid;
+    before(async () => {
+      root = attachmentRoot();
+      imap = await startImap(layout);
+      port = imap.address().port;
+      smtp = await startSmtp();
+      mcp = await connectMcp(envFor(port, { ATTACHMENT_DIR: root.dir, ...sendEnv(smtp) }));
+      await call(mcp, 'list_attachments'); // makes outbox/ and received/ (no validateConfig here)
+      outbox = join(root.dir, 'outbox');
+      for (const [name, content] of OUTBOX_FILES) writeFileSync(join(outbox, name), content);
+    });
+    after(async () => {
+      await mcp.close();
+      await new Promise((resolve) => smtp.server.close(resolve));
+      await new Promise((resolve) => imap.close(resolve));
+      rmSync(root.base, { recursive: true, force: true });
+    });
+
+    it('create_draft, update_draft and send_email take attachments; send_draft does not', async () => {
+      const tools = (await mcp.listTools()).tools;
+      for (const name of ['create_draft', 'update_draft', 'send_email']) {
+        const prop = tools.find((t) => t.name === name).inputSchema.properties.attachments;
+        assert.equal(prop?.type, 'array', name);
+        assert.equal(prop.maxItems, 10, name);
+        assert.match(prop.description, /by their bare names in the attachment folder's outbox\/ \(from list_attachments\), never a path/, name);
+      }
+      assert.equal(tools.find((t) => t.name === 'send_draft').inputSchema.properties.attachments, undefined);
+    });
+
+    it('create_draft: the saved draft carries each file with its bytes, name and type; the result lists them', async () => {
+      const names = OUTBOX_FILES.map(([name]) => name);
+      const res = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 draft', body: 'See attached', attachments: names });
+      assert.equal(res.created, true, JSON.stringify(res));
+      assert.deepEqual(res.attachments, OUTBOX_FILES.map(([name, content]) => ({ name, size: Buffer.byteLength(content) })));
+      const saved = await draft('b10 draft');
+      assert.deepEqual(await attachmentsOf(saved.raw), OUTBOX_FILES.map(([filename, content, contentType]) => ({ filename, contentType, content: Buffer.from(content) })));
+      assert.equal(saved.parsed.text.trim(), 'See attached');
+      assert.match(saved.raw, /filename\*0?\*=utf-8''R%C3%A9sum%C3%A9/i, 'a non-ASCII name is RFC 2231-encoded');
+      assert.ok(!JSON.stringify(res).includes(JSON.stringify(root.base).slice(1, -1)), 'no absolute path in the result');
+    });
+
+    it('a reply with attachments threads and attaches', async () => {
+      const res = await call(mcp, 'create_draft', { reply_to_uid: 2, body: 'Here it is', attachments: ['notes.txt'] });
+      assert.deepEqual(res.attachments, [{ name: 'notes.txt', size: 20 }]);
+      const saved = await draft('Re: Message 2');
+      assert.equal(saved.parsed.inReplyTo, '<msg2@example.com>');
+      assert.deepEqual((await attachmentsOf(saved.raw)).map((a) => a.filename), ['notes.txt']);
+    });
+
+    it('send_email sends the files; the SMTP data and the Sent copy carry the same bytes', async () => {
+      const before = smtp.received.length;
+      const res = await call(mcp, 'send_email', { to: 'r@example.com', subject: 'b10 sent', body: 'Files', attachments: ['report.pdf', 'notes.txt'] });
+      assert.equal(res.sent, true, JSON.stringify(res));
+      assert.deepEqual(res.attachments, [{ name: 'report.pdf', size: 512 }, { name: 'notes.txt', size: 20 }]);
+      assert.equal(smtp.received.length, before + 1);
+      const expected = [
+        { filename: 'report.pdf', contentType: 'application/pdf', content: BINARY },
+        { filename: 'notes.txt', contentType: 'text/plain', content: Buffer.from(OUTBOX_FILES[1][1]) },
+      ];
+      assert.deepEqual(await attachmentsOf(smtp.received.at(-1).raw), expected);
+      const copy = (await inspect(port, L.sent)).find((m) => m.parsed.subject === 'b10 sent');
+      assert.deepEqual(await attachmentsOf(copy.raw), expected);
+    });
+
+    it('update_draft keeps the stored attachments (not re-read from disk), replaces them with a list, removes them with []', async () => {
+      writeFileSync(join(outbox, 'keep.bin'), 'ORIGINAL');
+      await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 upd', body: 'v1', attachments: ['keep.bin'] });
+      writeFileSync(join(outbox, 'keep.bin'), 'CHANGED ON DISK');
+      const kept = await call(mcp, 'update_draft', { uid: await draftUid('b10 upd'), subject: 'b10 upd 2' });
+      assert.equal(kept.updated, true, JSON.stringify(kept));
+      assert.deepEqual(kept.kept_attachments, [{ filename: 'keep.bin', size: 8 }]);
+      assert.equal(kept.attachments, undefined);
+      assert.deepEqual(await attachmentsOf((await draft('b10 upd 2')).raw), [{ filename: 'keep.bin', contentType: 'application/octet-stream', content: Buffer.from('ORIGINAL') }]);
+
+      const replaced = await call(mcp, 'update_draft', { uid: await draftUid('b10 upd 2'), subject: 'b10 upd 3', attachments: ['notes.txt', 'keep.bin'] });
+      assert.deepEqual(replaced.attachments, [{ name: 'notes.txt', size: 20 }, { name: 'keep.bin', size: 15 }]);
+      assert.equal(replaced.kept_attachments, undefined);
+      const three = await draft('b10 upd 3');
+      assert.deepEqual((await attachmentsOf(three.raw)).map((a) => [a.filename, a.content.toString()]), [['notes.txt', OUTBOX_FILES[1][1]], ['keep.bin', 'CHANGED ON DISK']]);
+      assert.equal(three.parsed.text.trim(), 'v1', 'the body is kept');
+
+      const removed = await call(mcp, 'update_draft', { uid: three.uid, subject: 'b10 upd 4', attachments: [] });
+      assert.deepEqual(removed.attachments, []);
+      assert.deepEqual(await attachmentsOf((await draft('b10 upd 4')).raw), []);
+    });
+
+    it('update_draft keeps an embedded image embedded and a mail client\'s attachment as stored', async () => {
+      const related =
+        'Content-Type: multipart/related; boundary="RR"\r\n\r\n--RR\r\nContent-Type: text/html\r\n\r\n<p>logo <img src="cid:logo1"></p>\r\n' +
+        '--RR\r\nContent-Type: image/png\r\nContent-ID: <logo1>\r\nContent-Disposition: inline; filename="logo.png"\r\n' +
+        'Content-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n--RR--';
+      await appendRaw(port, L.drafts, 'From: me@example.com\r\nTo: x@example.com\r\nSubject: b10 client draft\r\n' + mime('mixed', [related, filePart('kept.pdf', 'KEPT-PDF', 'application/pdf')]));
+      const res = await call(mcp, 'update_draft', { uid: await draftUid('b10 client draft'), subject: 'b10 client draft 2' });
+      assert.deepEqual(res.kept_attachments, [{ filename: 'logo.png', size: 6 }, { filename: 'kept.pdf', size: 8 }]);
+      const shown = await call(mcp, 'get_draft', { uid: await draftUid('b10 client draft 2') });
+      assert.deepEqual(shown.attachments.map((a) => [a.filename, a.content_type, a.embedded]), [['logo.png', 'image/png', true], ['kept.pdf', 'application/pdf', undefined]]);
+      const stored = (await inspect(port, L.drafts)).find((m) => m.parsed.subject === 'b10 client draft 2');
+      assert.match(stored.raw, /cid:logo1/, 'the stored HTML still points at the image');
+      assert.ok(!stored.raw.includes('data:image'), 'not turned into a data: URL');
+    });
+
+    it('send_draft sends the attachments as saved, reading no file, and refuses attachments', async () => {
+      writeFileSync(join(outbox, 'send.bin'), 'AS SAVED');
+      await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 send draft', body: 'x', attachments: ['send.bin'] });
+      writeFileSync(join(outbox, 'send.bin'), 'REPLACED');
+      const uid = await draftUid('b10 send draft');
+      const before = smtp.received.length;
+      assert.match((await call(mcp, 'send_draft', { uid, attachments: ['notes.txt'] })).error, /send_draft sends the draft as saved and takes no attachments/);
+      assert.equal(smtp.received.length, before, 'nothing sent');
+      const res = await call(mcp, 'send_draft', { uid });
+      assert.equal(res.sent, true, JSON.stringify(res));
+      assert.deepEqual((await attachmentsOf(smtp.received.at(-1).raw)).map((a) => [a.filename, a.content.toString()]), [['send.bin', 'AS SAVED']]);
+    });
+  });
+}
+
+describe('attachments: what is never attached (B10)', () => {
+  let imap;
+  let port;
+  let smtp;
+  let mcp;
+  let root;
+  let outbox;
+  const drafts = async () => (await inspect(port, LAYOUTS.gmail.drafts)).length;
+  before(async () => {
+    root = attachmentRoot();
+    imap = await startImap('gmail');
+    port = imap.address().port;
+    smtp = await startSmtp();
+    mcp = await connectMcp(envFor(port, { ATTACHMENT_DIR: root.dir, MAX_ATTACHMENT_BYTES: '1000', ...sendEnv(smtp) }));
+    await call(mcp, 'list_attachments');
+    outbox = join(root.dir, 'outbox');
+    writeFileSync(join(outbox, 'ok.txt'), 'fine');
+    writeFileSync(join(outbox, '.env'), 'SECRET=1');
+    writeFileSync(join(root.dir, 'received', 'inbound.txt'), 'from a sender');
+    writeFileSync(join(root.base, 'secret.txt'), 'TOP SECRET');
+    mkdirSync(join(root.base, 'outside'));
+    writeFileSync(join(root.base, 'outside', 'deep.txt'), 'TOP SECRET');
+    mkdirSync(join(outbox, 'sub'));
+    writeFileSync(join(outbox, 'sub', 'deep.txt'), 'x');
+    symlinkSync(join(root.base, 'outside'), join(outbox, 'linkdir'), 'junction');
+    linkSync(join(root.base, 'secret.txt'), join(outbox, 'hard.txt'));
+    writeFileSync(join(outbox, 'big.bin'), 'b'.repeat(1001));
+    writeFileSync(join(outbox, 'max.bin'), 'm'.repeat(1000));
+  });
+  after(async () => {
+    await mcp.close();
+    await new Promise((resolve) => smtp.server.close(resolve));
+    await new Promise((resolve) => imap.close(resolve));
+    rmSync(root.base, { recursive: true, force: true });
+  });
+
+  /** Each value is refused by create_draft, send_email and update_draft with the message, and nothing is saved or sent. */
+  async function refused(attachments, pattern) {
+    const draftsBefore = await drafts();
+    const sentBefore = smtp.received.length;
+    for (const tool of ['create_draft', 'send_email', 'update_draft']) {
+      const args = tool === 'update_draft' ? { uid: 1, subject: 'no', attachments } : { to: 'r@example.com', subject: 'no', body: 'x', attachments };
+      const res = await call(mcp, tool, args);
+      assert.match(res.error ?? JSON.stringify(res), pattern, `${tool} ${JSON.stringify(attachments)}`);
+      assert.ok(!res.error.includes(root.base) && !res.error.includes('TOP SECRET'), res.error);
+    }
+    assert.equal(await drafts(), draftsBefore, 'nothing saved');
+    assert.equal(smtp.received.length, sentBefore, 'nothing sent');
+  }
+
+  it('refuses a path, a hidden or device name, and anything that is not a plain name', async () => {
+    const notAName = (problem) => new RegExp(`^Error: attachments\\[0\\] \\(.*\\) is not a file name in outbox/: ${problem}\\. Nothing was saved or sent\\.$`);
+    const slash = notAName('it has a / or \\\\: give the bare name, not a path');
+    for (const name of ['../secret.txt', '..\\secret.txt', 'C:\\x', 'sub/deep.txt', '/etc/passwd', '\\\\server\\share\\x', '../../a/b/att/outbox/ok.txt']) await refused([name], slash);
+    for (const name of ['C:x', 'ok.txt:stream', 'ok.txt::$DATA']) await refused([name], notAName('it has a ":" \\(a drive or a stream name\\)'));
+    for (const name of ['.env', '.ok.txt']) await refused([name], notAName('it starts with a dot \\(hidden files are never attached\\)'));
+    for (const name of ['..', '.']) await refused([name], notAName('it is not a file name'));
+    for (const name of ['CON', 'con.txt', 'NUL', 'COM1.log', 'COM\u00b9.log', 'lpt9', 'CON .txt']) await refused([name], notAName('it is a Windows device name'));
+    for (const name of ['ok.txt.', 'ok.txt ']) await refused([name], notAName('it ends with a dot or a space'));
+    for (const name of ['a\nb', 'ok\u0000.txt', 'tab\t.txt', 'x\ud800.txt']) await refused([name], notAName('it has a control character'));
+    for (const name of ['a*b', 'a?b', 'a"b', 'a<b', 'a|b']) await refused([name], notAName('it has one of <>"\\|\\?\\*'));
+    await refused(['x'.repeat(256)], notAName('it is longer than 255 characters'));
+    await refused([''], notAName('it must be a non-empty file name'));
+    await refused([42], /attachments\[0\] \(a number\) is not a file name/);
+    await refused([null], /attachments\[0\] \(a null\) is not a file name/);
+    await refused(['ok.txt', ['x']], /attachments\[1\] \(a list\) is not a file name/);
+    await refused('ok.txt', /attachments must be a list of file names in outbox\//);
+  });
+
+  it('refuses what is not a regular file of its own directly in outbox/', async () => {
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const outboxFile = (name, why) => new RegExp(`^Error: outbox/${esc(name)} ${why}; nothing was saved or sent$`);
+    await refused(['inbound.txt'], outboxFile('inbound.txt', 'does not exist \\(see list_attachments\\)'));
+    await refused(['nope.txt'], outboxFile('nope.txt', 'does not exist \\(see list_attachments\\)'));
+    await refused(['sub'], outboxFile('sub', 'is a folder: only a file directly in outbox/ can be attached'));
+    await refused(['linkdir'], outboxFile('linkdir', 'is a symbolic link or junction: only a real file in outbox/ can be attached'));
+    await refused(['hard.txt'], outboxFile('hard.txt', 'has 2 hard links: only a file with no other link can be attached'));
+    // A file symbolic link needs a privilege on Windows: tested where it can be made
+    let fileLink = true;
+    try {
+      symlinkSync(join(root.base, 'secret.txt'), join(outbox, 'link.txt'), 'file');
+    } catch (err) {
+      if (err.code !== 'EPERM') throw err;
+      fileLink = false;
+    }
+    if (fileLink) await refused(['link.txt'], outboxFile('link.txt', 'is a symbolic link or junction: only a real file in outbox/ can be attached'));
+    assert.ok(fileLink || process.platform === 'win32', 'a file link can be made off Windows');
+    // A good file before a bad one: still nothing saved or sent
+    await refused(['ok.txt', 'hard.txt'], /outbox\/hard\.txt has 2 hard links/);
+  });
+
+  it('refuses over the size and count limits, and the same file twice', async () => {
+    await refused(['big.bin'], /^Error: outbox\/big\.bin is 1001 bytes; the most is 1000 bytes \(MAX_ATTACHMENT_BYTES\); nothing was saved or sent$/);
+    await refused(Array.from({ length: 11 }, (_, i) => `f${i}.txt`), /^Error: attachments takes at most 10 files \(got 11\); nothing was saved or sent$/);
+    await refused(['ok.txt', 'ok.txt'], /^Error: attachments names "ok\.txt" twice; nothing was saved or sent$/);
+    // A case variant is the same file where names ignore case (Windows, macOS), another name elsewhere
+    const caseless = existsSync(join(outbox, 'OK.TXT'));
+    await refused(['ok.txt', 'OK.TXT'], caseless ? /attachments names one file twice \("ok\.txt" and "OK\.TXT"\)/ : /outbox\/OK\.TXT does not exist/);
+    // Exactly at the limit, and ten files, are fine
+    for (let i = 0; i < 9; i++) writeFileSync(join(outbox, `f${i}.txt`), `f${i}`);
+    const ten = ['max.bin', ...Array.from({ length: 9 }, (_, i) => `f${i}.txt`)];
+    const res = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 ten', body: 'x', attachments: ten });
+    assert.deepEqual(res.attachments?.map((a) => a.name), ten, JSON.stringify(res));
+    assert.equal(res.attachments[0].size, 1000);
+  });
+
+  it('refuses when outbox/ is no longer the folder found at startup', async () => {
+    const moved = join(root.base, 'moved-outbox');
+    renameSync(outbox, moved);
+    symlinkSync(join(root.base, 'outside'), outbox, 'junction');
+    try {
+      await refused(['deep.txt'], /The attachment folder's outbox\/ is no longer the folder the server started with \(outbox is a symbolic link or junction; it must be a real folder\)/);
+    } finally {
+      rmSync(outbox, { recursive: true, force: true });
+      renameSync(moved, outbox);
+    }
+    assert.deepEqual((await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 back', body: 'x', attachments: ['ok.txt'] })).attachments, [{ name: 'ok.txt', size: 4 }]);
+  });
+
+  it('a body or html that is not text is refused: nodemailer never reads a path or fetches a URL', async () => {
+    const secret = join(root.base, 'secret.txt');
+    const before = await drafts();
+    for (const args of [{ body: { path: secret } }, { html: { path: secret } }, { body: { href: 'http://127.0.0.1:9/' } }]) {
+      const res = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 path', ...args });
+      assert.match(res.error ?? JSON.stringify(res), /^Error: (body|html) must be text$/);
+      assert.match((await call(mcp, 'send_email', { to: 'r@example.com', subject: 'b10 path', ...args })).error, /must be text/);
+      assert.match((await call(mcp, 'update_draft', { uid: 1, ...args })).error, /must be text/);
+    }
+    assert.equal(await drafts(), before);
+    assert.ok((await inspect(port, LAYOUTS.gmail.drafts)).every((m) => !m.raw.includes('TOP SECRET') && !m.raw.includes(Buffer.from('TOP SECRET').toString('base64'))));
+  });
+});
+
+describe('attachments: limits of a whole message, swaps and the read (B10)', () => {
+  const roots = [];
+  let imap;
+  let port;
+  let smtp;
+  before(async () => {
+    imap = await startImap('gmail');
+    port = imap.address().port;
+    smtp = await startSmtp();
+  });
+  after(async () => {
+    await new Promise((resolve) => smtp.server.close(resolve));
+    await new Promise((resolve) => imap.close(resolve));
+    for (const r of roots) rmSync(r.base, { recursive: true, force: true });
+  });
+  /** A config with ATTACHMENT_DIR at a fresh root (outbox/ made), `files` written there, and `hook` as config.outboxHook. */
+  function setup(files, { hook, env = {} } = {}) {
+    const r = attachmentRoot();
+    roots.push(r);
+    const config = loadConfig(envFor(port, { ATTACHMENT_DIR: r.dir, ...sendEnv(smtp), ...env }));
+    mkdirSync(join(r.dir, 'outbox'));
+    mkdirSync(join(r.dir, 'received'));
+    for (const [name, content] of Object.entries(files)) writeFileSync(join(r.dir, 'outbox', name), content);
+    if (hook) config.outboxHook = hook;
+    return { config, outbox: join(r.dir, 'outbox'), base: r.base };
+  }
+
+  it('all files together over 25 MiB, or a message over 25 MiB once encoded, is refused', async () => {
+    const half = Buffer.alloc(13 * 1024 * 1024, 0x61);
+    const { config } = setup({ 'a.bin': half, 'b.bin': half, 'c.bin': Buffer.alloc(20 * 1024 * 1024, 0x62) }, { env: { MAX_ATTACHMENT_BYTES: String(100 * 1024 * 1024) } });
+    const mcp = await connectConfig(config);
+    try {
+      const sent = smtp.received.length;
+      const two = await call(mcp, 'send_email', { to: 'r@example.com', subject: 'big', body: 'x', attachments: ['a.bin', 'b.bin'] });
+      assert.equal(two.error, `Error: outbox/b.bin is ${half.length} bytes; with the files before it the attachments come to over 26214400 bytes (25 MiB), the most one message carries; nothing was saved or sent`);
+      const encoded = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'big', body: 'x', attachments: ['c.bin'] });
+      assert.match(encoded.error, /^Error: With its attachments the message is \d+ bytes \(base64 makes a file about a third larger\); the most is 26214400 bytes \(25 MiB\)\. Nothing was saved or sent\.$/);
+      assert.match((await call(mcp, 'send_email', { to: 'r@example.com', subject: 'big', body: 'x', attachments: ['c.bin'] })).error, /With its attachments the message is/);
+      assert.equal(smtp.received.length, sent, 'nothing sent');
+      assert.ok(!(await inspect(port, LAYOUTS.gmail.drafts)).some((m) => m.parsed.subject === 'big'), 'nothing saved');
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('a file swapped for another between the check and the open is refused', async () => {
+    let outbox;
+    const hook = (stage, name) => {
+      if (stage === 'checked' && name === 'swap.txt') renameSync(join(outbox, 'other.txt'), join(outbox, 'swap.txt'));
+    };
+    const s = setup({ 'swap.txt': 'CHECKED', 'other.txt': 'SWAPPED IN' }, { hook });
+    outbox = s.outbox;
+    const mcp = await connectConfig(s.config);
+    try {
+      const sent = smtp.received.length;
+      const res = await call(mcp, 'send_email', { to: 'r@example.com', subject: 'swap', body: 'x', attachments: ['swap.txt'] });
+      assert.equal(res.error, 'Error: outbox/swap.txt changed while it was being checked; nothing was saved or sent');
+      assert.equal(smtp.received.length, sent);
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('a name swapped for a link or junction between the check and the open is refused', async () => {
+    let s;
+    const hook = (stage, name) => {
+      if (stage !== 'checked' || name !== 'swap.txt') return;
+      rmSync(join(s.outbox, 'swap.txt'));
+      symlinkSync(join(s.base, 'away'), join(s.outbox, 'swap.txt'), 'junction');
+    };
+    s = setup({ 'swap.txt': 'CHECKED' }, { hook });
+    mkdirSync(join(s.base, 'away'));
+    const mcp = await connectConfig(s.config);
+    try {
+      const res = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'swap link', body: 'x', attachments: ['swap.txt'] });
+      // O_NOFOLLOW refuses the link where the platform has it; on Windows the handle is a folder
+      assert.match(res.error, /^Error: outbox\/swap\.txt (is a symbolic link or junction|is not a regular file|changed while it was being checked)[:;]/);
+      assert.ok(!(await inspect(port, LAYOUTS.gmail.drafts)).some((m) => m.parsed.subject === 'swap link'));
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('a file replaced after the checks: what is sent is the checked file, read once, never the replacement', async () => {
+    let s;
+    let swapped = false;
+    const opened = [];
+    const hook = (stage, name) => {
+      if (stage !== 'opened') return;
+      opened.push(name);
+      writeFileSync(join(s.outbox, 'new.txt'), 'REPLACEMENT');
+      try {
+        renameSync(join(s.outbox, 'new.txt'), join(s.outbox, name));
+        swapped = true;
+      } catch (err) {
+        // Windows refuses to replace a file that is open
+        if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+      }
+    };
+    s = setup({ 'live.txt': 'CHECKED CONTENT' }, { hook });
+    const mcp = await connectConfig(s.config);
+    try {
+      const res = await call(mcp, 'send_email', { to: 'r@example.com', subject: 'replaced', body: 'x', attachments: ['live.txt'] });
+      assert.equal(res.sent, true, JSON.stringify(res));
+      assert.ok(swapped || process.platform === 'win32', 'the replacement happened');
+      assert.deepEqual(opened, ['live.txt'], 'read once: the send and its Sent copy are built from the same bytes');
+      assert.deepEqual((await attachmentsOf(smtp.received.at(-1).raw)).map((a) => a.content.toString()), ['CHECKED CONTENT']);
+      const copy = (await inspect(port, LAYOUTS.gmail.sent)).find((m) => m.parsed.subject === 'replaced');
+      assert.deepEqual((await attachmentsOf(copy.raw)).map((a) => a.content.toString()), ['CHECKED CONTENT']);
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('send_email without ALLOW_SEND reads no file', async () => {
+    const opened = [];
+    const s = setup({ 'ok.txt': 'x' }, { hook: (stage, name) => opened.push(`${stage}:${name}`), env: { ALLOW_SEND: 'false' } });
+    const mcp = await connectConfig(s.config);
+    try {
+      assert.match((await call(mcp, 'send_email', { to: 'r@example.com', subject: 's', body: 'b', attachments: ['ok.txt'] })).error, /Sending is disabled/);
+      const { handlers } = await import('../server.js');
+      await assert.rejects(handlers.send_email(s.config, { to: 'r@example.com', subject: 's', attachments: ['ok.txt'] }), /Sending is disabled/);
+      assert.deepEqual(opened, []);
+      assert.ok((await mcp.listTools()).tools.find((t) => t.name === 'create_draft').inputSchema.properties.attachments, 'drafts still take them');
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('without ATTACHMENT_DIR the parameter is absent and refused', async () => {
+    const mcp = await connectMcp(envFor(port, sendEnv(smtp)));
+    try {
+      const tools = (await mcp.listTools()).tools;
+      for (const name of ['create_draft', 'update_draft', 'send_email']) {
+        assert.equal(tools.find((t) => t.name === name).inputSchema.properties.attachments, undefined, name);
+      }
+      const before = smtp.received.length;
+      const disabled = 'Error: Attachments are disabled on this server (set ATTACHMENT_DIR to the folder for them).';
+      for (const attachments of [['ok.txt'], []]) {
+        assert.equal((await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'no dir', body: 'x', attachments })).error, disabled);
+        assert.equal((await call(mcp, 'send_email', { to: 'r@example.com', subject: 'no dir', body: 'x', attachments })).error, disabled);
+        assert.equal((await call(mcp, 'update_draft', { uid: 1, subject: 'no dir', attachments })).error, disabled);
+      }
+      assert.equal(smtp.received.length, before);
+      assert.ok(!(await inspect(port, LAYOUTS.gmail.drafts)).some((m) => m.parsed.subject === 'no dir'));
+      // attachments: null counts as not given
+      assert.equal((await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'null ok', body: 'x', attachments: null })).created, true);
+    } finally {
+      await mcp.close();
+    }
   });
 });

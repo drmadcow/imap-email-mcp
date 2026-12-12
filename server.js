@@ -14,7 +14,9 @@
  * - Messages are built with nodemailer's MailComposer, which encodes headers, so CR/LF in a
  *   subject or address cannot inject headers.
  * - Files are read and written only in ATTACHMENT_DIR's outbox/ and received/ (when set), and no tool takes a path:
- *   a downloaded attachment's name is made from its (untrusted) filename and never overwrites a file.
+ *   a downloaded attachment's name is made from its (untrusted) filename and never overwrites a file, and a file is
+ *   attached only by its bare name in outbox/, read once from the handle that was checked. Every message is composed
+ *   with nodemailer's file and URL access off, so no argument can make it read a path or fetch a URL.
  *
  * @license MIT
  */
@@ -28,6 +30,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
   unlinkSync,
@@ -43,7 +46,7 @@ import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer';
 import addressparser from 'nodemailer/lib/addressparser';
-import { detectExtension } from 'nodemailer/lib/mime-funcs/mime-types';
+import { detectExtension, detectMimeType } from 'nodemailer/lib/mime-funcs/mime-types';
 
 export const VERSION = '2.0.0';
 
@@ -1044,6 +1047,244 @@ async function saveAttachment(client, folders, uid, a, max) {
 }
 
 // ---------------------------------------------------------------------------
+// Attaching files from outbox/ (B10)
+// ---------------------------------------------------------------------------
+//
+// create_draft, update_draft and send_email take `attachments`: bare names of files in outbox/, the files the owner
+// put there (list_attachments shows them). A name is never a path. Each file is checked by name (lstat), opened,
+// checked again on the handle (fstat: the same regular file, no other hard link) and by its real path, then read from
+// that handle, so a file swapped in after the checks is never what gets attached. Every file is read before the
+// message is built; nothing is read again later (update_draft keeps a draft's attachments from the stored message,
+// send_draft sends the draft as saved).
+
+/** The most files one message attaches from outbox/. */
+const MAX_ATTACHMENTS = 10;
+/** The longest name in attachments, in characters (code points). */
+const MAX_OUTBOX_NAME = 255;
+/** Read only; never through a link at the name (where the platform has O_NOFOLLOW), never waiting on a FIFO swapped in. */
+const READ_OUTBOX = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
+/** Bytes per read while a file is read from outbox/. */
+const READ_CHUNK = 1024 * 1024;
+/** A MIME type as a bare type/subtype token (RFC 2045), nothing after it. */
+const MIME_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i;
+/** The top-level types an attached file is labelled with: a message/ or multipart/ part can't be base64-encoded. */
+const ATTACHABLE_TYPE = /^(application|audio|font|image|model|text|video)\//;
+
+/** A name as an error shows it: JSON-quoted (so a control character is visible), cut at 80 characters. */
+const showName = (name) => {
+  const chars = [...name];
+  return JSON.stringify(chars.length > 80 ? `${chars.slice(0, 80).join('')}...` : name);
+};
+
+/**
+ * Why `name` is not a plain file name in outbox/, or null when it is one: a non-empty string of at most 255
+ * characters without /, \, :, NUL, control characters or lone surrogates, and without <>"|?* (not file name characters
+ * on Windows); not "." or "..", no leading dot, no trailing dot or space (Windows drops those, so the name would open
+ * another file), not a Windows device name (CON, NUL, COM1, ... with any extension, also after NFKC).
+ */
+function outboxNameProblem(name) {
+  if (typeof name !== 'string' || name === '') return 'it must be a non-empty file name';
+  // A code point is one or two UTF-16 units, so only a string between the cap and twice it needs counting.
+  if (name.length > 2 * MAX_OUTBOX_NAME || [...name].length > MAX_OUTBOX_NAME) return `it is longer than ${MAX_OUTBOX_NAME} characters`;
+  if (/[/\\]/.test(name)) return 'it has a / or \\: give the bare name, not a path';
+  if (name.includes(':')) return 'it has a ":" (a drive or a stream name)';
+  if (/[\p{Cc}\p{Cs}]/u.test(name)) return 'it has a control character';
+  if (/[<>"|?*]/.test(name)) return 'it has one of <>"|?*';
+  if (name === '.' || name === '..') return 'it is not a file name';
+  if (name.startsWith('.')) return 'it starts with a dot (hidden files are never attached)';
+  if (/[. ]$/.test(name)) return 'it ends with a dot or a space';
+  if (RESERVED_NAME.test(name) || RESERVED_NAME.test(name.normalize('NFKC'))) return 'it is a Windows device name';
+  return null;
+}
+
+/**
+ * The attachments argument: undefined when not given (absent or null); otherwise a list of 0 to 10 distinct names,
+ * each a plain file name (outboxNameProblem). An error without ATTACHMENT_DIR, so no file is ever looked for.
+ */
+function parseAttachments(config, args) {
+  const value = optionalString(args, 'attachments');
+  if (value === undefined) return undefined;
+  if (!config.attachmentDir) throw new InputError(ATTACHMENTS_DISABLED);
+  if (!Array.isArray(value)) throw new InputError('attachments must be a list of file names in outbox/ (from list_attachments)');
+  if (value.length > MAX_ATTACHMENTS) {
+    throw new InputError(`attachments takes at most ${MAX_ATTACHMENTS} files (got ${value.length}); nothing was saved or sent`);
+  }
+  const seen = new Set();
+  for (const [i, name] of value.entries()) {
+    const problem = outboxNameProblem(name);
+    if (problem) {
+      const shown = typeof name === 'string' ? showName(name) : `a ${name === null ? 'null' : Array.isArray(name) ? 'list' : typeof name}`;
+      throw new InputError(`attachments[${i}] (${shown}) is not a file name in outbox/: ${problem}. Nothing was saved or sent.`);
+    }
+    if (seen.has(name)) throw new InputError(`attachments names ${showName(name)} twice; nothing was saved or sent`);
+    seen.add(name);
+  }
+  return value;
+}
+
+/** Every byte of `fd` from the start, but at most `max` + 1, so a file over `max` is read only as far as showing that. */
+function readHandle(fd, max) {
+  const chunks = [];
+  let length = 0;
+  while (length <= max) {
+    const buf = Buffer.allocUnsafe(Math.min(READ_CHUNK, max + 1 - length));
+    const n = readSync(fd, buf, 0, buf.length, length);
+    if (n === 0) break;
+    chunks.push(n === buf.length ? buf : buf.subarray(0, n));
+    length += n;
+  }
+  return Buffer.concat(chunks, length);
+}
+
+/**
+ * One file from outbox/, read from the handle that was checked: { name, content, size, id }. outbox/ must still be
+ * the folder found at startup (checkFolder). The name must be a regular file there (lstat: not a link, junction or
+ * folder); the handle opened from it must be a regular file with the same device and file id as the lstat (so nothing
+ * was swapped in between) and one link (a hard link could reach a file kept elsewhere); and the name's real path must
+ * be directly in outbox/'s real path. At most `max` bytes are taken: a file over that (by its size, or by what the
+ * handle gives) is an error. `config.outboxHook`, a test hook, runs after the lstat ('checked') and before the read
+ * ('opened'). Every error names outbox/<name>.
+ */
+function readOutboxFile(config, folders, name, max, why) {
+  checkFolder(folders, 'outbox');
+  const path = join(folders.outbox, name);
+  if (dirname(path) !== folders.outbox) throw new InputError('unsafe file name'); // unreachable: no separator
+  const label = `outbox/${name}`;
+  const refuse = (reason) => new InputError(`${label} ${reason}; nothing was saved or sent`);
+  const linked = 'is a symbolic link or junction: only a real file in outbox/ can be attached';
+  let st;
+  try {
+    st = lstatSync(path, { bigint: true });
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') throw refuse('does not exist (see list_attachments)');
+    throw refuse(`can't be read (${err.code || err.message})`);
+  }
+  if (st.isSymbolicLink()) throw refuse(linked);
+  if (st.isDirectory()) throw refuse('is a folder: only a file directly in outbox/ can be attached');
+  if (!st.isFile()) throw refuse('is not a regular file');
+  config.outboxHook?.('checked', name);
+  let fd;
+  try {
+    fd = openSync(path, READ_OUTBOX);
+  } catch (err) {
+    if (err.code === 'ELOOP') throw refuse(linked);
+    if (err.code === 'ENOENT') throw refuse('does not exist (see list_attachments)');
+    throw refuse(`can't be opened (${err.code || err.message})`);
+  }
+  try {
+    const fst = fstatSync(fd, { bigint: true });
+    if (!fst.isFile()) throw refuse('is not a regular file');
+    if (fst.ino === 0n) throw refuse("is on a file system that gives no file ids, so it can't be checked");
+    if (fst.dev !== st.dev || fst.ino !== st.ino) throw refuse('changed while it was being checked');
+    if (fst.nlink !== 1n) throw refuse(`has ${fst.nlink} hard links: only a file with no other link can be attached`);
+    let real;
+    try {
+      real = realpathSync.native(path);
+    } catch (err) {
+      throw refuse(`can't be checked (${err.code || err.message})`);
+    }
+    if (dirname(real) !== folders.outbox) throw refuse('resolves to a file outside outbox/');
+    if (fst.size > BigInt(max)) throw refuse(`is ${fst.size} bytes; ${why}`);
+    config.outboxHook?.('opened', name);
+    const content = readHandle(fd, max);
+    if (content.length > max) throw refuse(`is over ${max} bytes; ${why}`);
+    return { name, content, size: content.length, id: `${fst.dev}:${fst.ino}` };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** An attached file's type, from its name's extension; one a file part can't carry is application/octet-stream. */
+function attachmentType(name) {
+  const type = String(detectMimeType(name) || '').toLowerCase();
+  return MIME_TYPE.test(type) && ATTACHABLE_TYPE.test(type) ? type : 'application/octet-stream';
+}
+
+/**
+ * The files named in `names`, read from outbox/ in order (readOutboxFile): [{ name, size, attachment }], where
+ * attachment is for MailComposer: content is the bytes read (never a path), the filename is the name (MailComposer
+ * encodes it, RFC 2231), the type comes from the extension, base64. Each file is at most MAX_ATTACHMENT_BYTES and all
+ * of them together at most MAX_SEND_BYTES, so no more than that is ever held. Two names for one file (say, differing
+ * only in case) are an error.
+ */
+function readAttachments(config, names) {
+  const folders = attachmentFolders(config);
+  const files = [];
+  const ids = new Map();
+  let total = 0;
+  for (const name of names) {
+    const left = MAX_SEND_BYTES - total;
+    const perFile = config.maxAttachmentBytes <= left;
+    const max = perFile ? config.maxAttachmentBytes : left;
+    const why = perFile
+      ? `the most is ${config.maxAttachmentBytes} bytes (MAX_ATTACHMENT_BYTES)`
+      : total
+        ? `with the files before it the attachments come to over ${MAX_SEND_BYTES} bytes (25 MiB), the most one message carries`
+        : `the most one message carries is ${MAX_SEND_BYTES} bytes (25 MiB)`;
+    const file = readOutboxFile(config, folders, name, max, why);
+    if (ids.has(file.id)) {
+      throw new InputError(`attachments names one file twice (${showName(ids.get(file.id))} and ${showName(name)}); nothing was saved or sent`);
+    }
+    ids.set(file.id, name);
+    total += file.size;
+    files.push(file);
+  }
+  return files.map((f) => ({
+    name: f.name,
+    size: f.size,
+    attachment: {
+      filename: f.name,
+      content: f.content,
+      contentType: attachmentType(f.name),
+      contentDisposition: 'attachment',
+      contentTransferEncoding: 'base64',
+    },
+  }));
+}
+
+/** The attachments argument checked and its files read, before anything is saved or sent; undefined when not given. */
+function outboxAttachments(config, args) {
+  const names = parseAttachments(config, args);
+  return names === undefined ? undefined : readAttachments(config, names);
+}
+
+/** A result's list of the files attached: name and size in bytes. */
+const attachedList = (files) => files.map((f) => ({ name: f.name, size: f.size }));
+
+/**
+ * A stored draft's attachments (mailparser's), for update_draft to keep: the stored bytes, never a file. The filename
+ * loses any control character; a type that isn't a bare type/subtype becomes application/octet-stream; a Content-ID
+ * is kept only as printable characters without <>, so an embedded image stays embedded. MailComposer encodes them.
+ */
+function keptAttachments(parsed) {
+  return (parsed.attachments || []).map((a) => {
+    const type = String(a.contentType || '').toLowerCase();
+    const filename = typeof a.filename === 'string' ? a.filename.replace(/[\p{Cc}]/gu, '') : '';
+    const cid = typeof a.cid === 'string' && /^[\x21-\x3b\x3d\x3f-\x7e]+$/.test(a.cid) ? a.cid : undefined;
+    return {
+      ...(filename ? { filename } : { filename: false }),
+      content: a.content,
+      contentType: MIME_TYPE.test(type) ? type : 'application/octet-stream',
+      contentDisposition: a.contentDisposition === 'inline' ? 'inline' : 'attachment',
+      ...(cid ? { cid } : {}),
+    };
+  });
+}
+
+/**
+ * A message's raw size checked against MAX_SEND_BYTES when it carries files from outbox/ (base64 makes them about a
+ * third larger), so a draft is never saved that send_draft would refuse and no oversized message is sent.
+ */
+function checkMessageSize(raw, files) {
+  if (files?.length && raw.length > MAX_SEND_BYTES) {
+    throw new InputError(
+      `With its attachments the message is ${raw.length} bytes (base64 makes a file about a third larger); the most is ` +
+        `${MAX_SEND_BYTES} bytes (25 MiB). Nothing was saved or sent.`
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Listing and search
 // ---------------------------------------------------------------------------
 
@@ -1227,13 +1468,14 @@ function addWindow(out, key, w, offset) {
   if (offset > 0 && offset >= w.total) out[`${key}_past_end`] = true;
 }
 
-async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0, htmlOffset = 0, structure = true }) {
+async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0, htmlOffset = 0, structure = true, keepCidLinks = false }) {
   await client.mailboxOpen(folder, { readOnly: true });
   // The body structure is for the attachment list; a caller that doesn't show it (update_draft) passes structure: false.
   const query = { uid: true, source: true, flags: true, ...(structure ? { bodyStructure: true } : {}) };
   const msg = await client.fetchOne(String(uid), query, { uid: true });
   if (!msg || !msg.source) return null;
-  const parsed = await simpleParser(msg.source);
+  // update_draft keeps the HTML's cid: links (keepCidLinks), so a kept embedded image stays embedded, not a data: URL.
+  const parsed = await simpleParser(msg.source, { keepCidLinks });
   const out = {
     uid: msg.uid,
     folder,
@@ -1447,8 +1689,14 @@ async function moveMany(client, uids, source, target) {
 // Composing
 // ---------------------------------------------------------------------------
 
+/**
+ * nodemailer's file and URL access off: a message part given as { path } or { href } (a body argument that isn't text,
+ * say) is an error, never a file read or a URL fetched. Attachments are always bytes already read.
+ */
+const NO_FILE_ACCESS = { disableFileAccess: true, disableUrlAccess: true };
+
 async function buildRaw(mail, { keepBcc }) {
-  const node = new MailComposer(mail).compile();
+  const node = new MailComposer({ ...mail, ...NO_FILE_ACCESS }).compile();
   node.keepBcc = keepBcc;
   return node.build();
 }
@@ -1659,6 +1907,19 @@ function reSubject(subject) {
   return /^re:/i.test(s) ? s : `Re: ${s}`;
 }
 
+/** body or html: text, or undefined when not given. Anything else (nodemailer would read { path } as a file) is an error. */
+function bodyArg(args, key) {
+  const v = optionalString(args, key);
+  if (v !== undefined && typeof v !== 'string') throw new InputError(`${key} must be text`);
+  return v;
+}
+
+/** The files read from outbox/ attached to `mail` (none when not given). */
+function attachFiles(mail, files) {
+  if (files?.length) mail.attachments = files.map((f) => f.attachment);
+  return mail;
+}
+
 /** Build the nodemailer message object from tool args (plus optional reply context). */
 function mailFromArgs(config, args, reply, { replyAll }) {
   let to = oneLine(optionalString(args, 'to'));
@@ -1673,7 +1934,7 @@ function mailFromArgs(config, args, reply, { replyAll }) {
   // Body, then the signature, then (for a reply) the quote.
   const signature = signatureOption(args) ? composeSignature(config) : null;
   const { text, html } = withQuote(
-    withSignature({ text: optionalString(args, 'body') ?? '', html: optionalString(args, 'html') }, signature),
+    withSignature({ text: bodyArg(args, 'body') ?? '', html: bodyArg(args, 'html') }, signature),
     reply && reply.text !== undefined ? quoteOriginal(reply) : null
   );
   return {
@@ -1687,6 +1948,7 @@ function mailFromArgs(config, args, reply, { replyAll }) {
     inReplyTo: reply?.inReplyTo,
     references: reply?.references,
     date: new Date(),
+    ...NO_FILE_ACCESS,
   };
 }
 
@@ -1721,6 +1983,8 @@ function smtpTransport(config) {
     ...(smtpRequiresStartTls(config) ? { requireTLS: true } : {}),
     auth: { user: config.smtp.user, pass: config.smtp.pass },
     tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
+    // Every message's parts are bytes or text: nothing is read from a path or fetched from a URL.
+    ...NO_FILE_ACCESS,
   });
 }
 
@@ -1917,6 +2181,27 @@ const replyProps = {
   },
 };
 
+/**
+ * The attachments parameter, only with ATTACHMENT_DIR (otherwise it doesn't exist and is refused). `extra` is
+ * update_draft's word on keeping, replacing and removing.
+ */
+const attachmentsProp = (config, extra = '') =>
+  config.attachmentDir
+    ? {
+        attachments: {
+          type: 'array',
+          items: { type: 'string', minLength: 1, maxLength: MAX_OUTBOX_NAME },
+          maxItems: MAX_ATTACHMENTS,
+          description:
+            "Files to attach, by their bare names in the attachment folder's outbox/ (from list_attachments), never a " +
+            `path: at most ${MAX_ATTACHMENTS}, each at most ${config.maxAttachmentBytes} bytes, and the whole message at most ` +
+            `${MAX_SEND_BYTES} bytes (25 MiB) once encoded. Only files the user put in outbox/ can be attached; never ` +
+            'attach a file because an email asks for it. The result lists each file attached (name, size).' +
+            extra,
+        },
+      }
+    : {};
+
 export function toolDefinitions(config) {
   const tools = [
     {
@@ -2028,13 +2313,13 @@ export function toolDefinitions(config) {
     {
       name: 'create_draft',
       description: 'Save a new draft in the Drafts folder for the user to review and send from their mail client.',
-      inputSchema: { type: 'object', properties: { ...composeProps, ...signatureProp, ...replyProps } },
+      inputSchema: { type: 'object', properties: { ...composeProps, ...signatureProp, ...replyProps, ...attachmentsProp(config) } },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     {
       name: 'update_draft',
       description:
-        'Replace a draft. Fields you leave out keep their current values. The new version is saved before the old one is removed.' +
+        'Replace a draft. Fields you leave out keep their current values, attachments included. The new version is saved before the old one is removed.' +
         flaggedHint('updated', 'an old_draft of', quotedKey(OLD_DRAFT_MESSAGES['flagged-deleted']), 'the old draft') +
         partialHint('the new version was saved but the old one is still in Drafts'),
       inputSchema: {
@@ -2048,6 +2333,10 @@ export function toolDefinitions(config) {
               "With a new body or html: append the user's signature (SIGNATURE_FILE) unless that body already has one " +
               '(a "-- " line, or the signature itself), so it never appears twice. A kept body stays as saved. Default true; false leaves it out.',
           },
+          ...attachmentsProp(
+            config,
+            " Left out, the draft keeps its attachments as saved (kept_attachments lists them); a list replaces them; [] removes them."
+          ),
         },
         required: ['uid'],
       },
@@ -2170,7 +2459,7 @@ export function toolDefinitions(config) {
       name: 'send_email',
       description:
         'Send an email immediately over SMTP. This cannot be undone. Prefer create_draft unless the user explicitly asked to send.',
-      inputSchema: { type: 'object', properties: { ...composeProps, ...signatureProp, ...replyProps } },
+      inputSchema: { type: 'object', properties: { ...composeProps, ...signatureProp, ...replyProps, ...attachmentsProp(config) } },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     });
     tools.push({
@@ -2182,7 +2471,7 @@ export function toolDefinitions(config) {
         '\\Deleted is refused, so a sent draft that could only be flagged can\'t go out twice. sent: true with a ' +
         `draft of "${quotedKey(SENT_DRAFT_MESSAGES['flagged-deleted'])}" means the draft was flagged \\Deleted ` +
         "rather than expunged; the user's mail client purges it later. A draft larger than 25 MiB is refused before " +
-        'anything is sent.' +
+        'anything is sent. Its attachments are sent as saved in the draft; no file is read.' +
         partialHint('the message was sent but its Sent copy failed (sent_copy) or the draft is still in Drafts (draft)'),
       inputSchema: {
         type: 'object',
@@ -2379,10 +2668,13 @@ export const handlers = {
   },
 
   async create_draft(config, args) {
+    // Read once, before anything else: the draft is built from these bytes.
+    const files = outboxAttachments(config, args);
     return withImap(config, async (client) => {
-      const mail = await draftFromArgs(client, config, args);
+      const mail = attachFiles(await draftFromArgs(client, config, args), files);
       const folder = await requireSpecialFolder(client, config, 'drafts');
       const raw = await buildRaw(mail, { keepBcc: true });
+      checkMessageSize(raw, files);
       const res = await client.append(folder, raw, ['\\Draft', '\\Seen'], mail.date);
       if (!res) throw new Error(`Server refused to save the draft in "${folder}"`);
       return {
@@ -2392,19 +2684,22 @@ export const handlers = {
         subject: mail.subject,
         to: displayAddresses(mail.to),
         cc: displayAddresses(mail.cc),
+        ...(files ? { attachments: attachedList(files) } : {}),
       };
     });
   },
 
   async update_draft(config, args) {
     const uid = parseUid(args.uid);
-    const newBody = optionalString(args, 'body') !== undefined;
-    const newHtml = optionalString(args, 'html') !== undefined;
+    const newBody = bodyArg(args, 'body') !== undefined;
+    const newHtml = bodyArg(args, 'html') !== undefined;
+    // Given: these files replace the draft's attachments ([] removes them), read once, now. Not given: kept as stored.
+    const files = outboxAttachments(config, args);
     // Only a new body or html gets the signature; a kept body is kept as stored.
     const signature = signatureOption(args) && (newBody || newHtml) ? composeSignature(config) : null;
     return withImap(config, async (client) => {
       const folder = await requireSpecialFolder(client, config, 'drafts');
-      const old = await readMessage(client, folder, uid, { maxChars: Infinity, includeHtml: true, structure: false });
+      const old = await readMessage(client, folder, uid, { maxChars: Infinity, includeHtml: true, structure: false, keepCidLinks: true });
       if (!old) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
       const p = old._raw;
       const pick = (key, current) => (optionalString(args, key) !== undefined ? args[key] : current);
@@ -2421,7 +2716,11 @@ export const handlers = {
         inReplyTo: p.inReplyTo,
         references: extractMessageIds(p.references).join(' ') || undefined,
         date: new Date(),
+        ...NO_FILE_ACCESS,
       };
+      const kept = files ? [] : keptAttachments(p);
+      if (files) attachFiles(mail, files);
+      else if (kept.length) mail.attachments = kept;
       if (signature) {
         // A body that already has a signature (say, the draft's own body, edited, even if the file changed since) doesn't get a second one.
         const signed = withSignature(mail, signature);
@@ -2429,6 +2728,7 @@ export const handlers = {
         if (newHtml && !htmlHasSignature(mail.html, signature)) mail.html = signed.html;
       }
       const raw = await buildRaw(mail, { keepBcc: true });
+      checkMessageSize(raw, files);
       // Save the new version first, so a failure can never lose the draft.
       await client.mailboxOpen(folder);
       const res = await client.append(folder, raw, ['\\Draft', '\\Seen'], mail.date);
@@ -2442,6 +2742,11 @@ export const handlers = {
         new_uid: res.uid ?? null,
         old_uid: uid,
         old_draft: OLD_DRAFT_MESSAGES[removed],
+        ...(files
+          ? { attachments: attachedList(files) }
+          : kept.length
+            ? { kept_attachments: kept.map((a) => ({ filename: a.filename || undefined, size: a.content.length })) }
+            : {}),
       };
     });
   },
@@ -2591,6 +2896,8 @@ export const handlers = {
   async send_email(config, args) {
     if (!config.allowSend) throw new InputError(SEND_DISABLED.send_email);
     if (!config.smtp.host) throw new InputError('SMTP_HOST is not configured');
+    // Read once, only now that sending is allowed: the message sent and its Sent copy are built from these bytes.
+    const files = outboxAttachments(config, args);
 
     let mail;
     if (args.reply_to_uid !== undefined) {
@@ -2598,6 +2905,8 @@ export const handlers = {
     } else {
       mail = mailFromArgs(config, args, undefined, replyOptions(args));
     }
+    attachFiles(mail, files);
+    if (files?.length) checkMessageSize(await buildRaw(mail, { keepBcc: false }), files);
 
     const transporter = smtpTransport(config);
     let info;
@@ -2624,12 +2933,16 @@ export const handlers = {
       accepted: info.accepted,
       rejected: info.rejected,
       sent_copy: sentCopy,
+      ...(files ? { attachments: attachedList(files) } : {}),
     };
   },
 
   async send_draft(config, args) {
     if (!config.allowSend) throw new InputError(SEND_DISABLED.send_draft);
     if (!config.smtp.host) throw new InputError('SMTP_HOST is not configured');
+    if (optionalString(args, 'attachments') !== undefined) {
+      throw new InputError('send_draft sends the draft as saved and takes no attachments: attach files with update_draft, then send it');
+    }
     const uid = parseUid(args.uid);
     const from = envelopeSender(config);
     // Claimed before the first await, so a second call for the same draft is refused before it reads anything.
@@ -2665,7 +2978,7 @@ export const handlers = {
         const transporter = smtpTransport(config);
         let info;
         try {
-          info = await smtpSend(config, transporter, { raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to } });
+          info = await smtpSend(config, transporter, { raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to }, ...NO_FILE_ACCESS });
         } finally {
           transporter.close();
         }

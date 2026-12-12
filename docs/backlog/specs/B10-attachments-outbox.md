@@ -54,4 +54,47 @@ README "Attachments": the outbox rule, and the gap the folder can't close in Cla
 tools could copy a file into `outbox/`): recommend a Claude Code permission rule that asks before any write into
 `outbox/`, and keeping `send_email`/`send_draft` on "ask".
 
+## Step 0 (build, 2026-12-11)
+
+Checked against `b9-attachment-download` (fab813b). No open question for the owner; these settle details within the goal:
+
+- **A hole the goal closes:** `body` and `html` reached nodemailer as given, and nodemailer reads a part given as
+  `{ path }` from disk and fetches one given as `{ href }`. So `create_draft { body: { path: "~/.ssh/id_rsa" } }`
+  saved that file in a draft (checked on the base: the draft is created), and `send_email` would have sent it. Now
+  `body` and `html` must be text, and every message is composed with nodemailer's `disableFileAccess` and
+  `disableUrlAccess` (on each message and on the SMTP transport), so no argument can make it read a path or fetch a URL.
+- **Reuse of B9:** `attachmentFolders` (startup checks, real paths) and `checkFolder` before each file (a moved,
+  removed or linked `outbox/` stops the call, as for `received/`); `RESERVED_NAME` for device names.
+- **Names**, besides the spec's rule: `<>"|?*` (not file name characters on Windows), a trailing dot or space (Windows
+  drops them, so `x.txt.` would open `x.txt`) and lone surrogates are refused too; the device-name check also runs on
+  the NFKC form (`COM¹`). An error names the argument's position and shows the name JSON-quoted; no absolute path.
+- **Checks, in order:** `lstat` (a regular file; a link, junction or folder refused), open (`O_RDONLY`, plus
+  `O_NOFOLLOW` and `O_NONBLOCK` where they exist, so a FIFO swapped in can't block), `fstat` on the handle (a regular
+  file, the same device and file id as the `lstat`, `nlink === 1`), then the real path's directory must be `outbox/`'s
+  real path. A file system that reports file id 0 is refused (the identity check would mean nothing there). Ids are
+  compared as bigints. Two names for one file (a case variant on Windows or macOS) count as a duplicate.
+- **Limits:** the per-file limit is `MAX_ATTACHMENT_BYTES` but never more than what is left of `MAX_SEND_BYTES`, so at
+  most 25 MiB is ever read and held; a file is read from its handle up to that limit plus one byte. After the build,
+  the whole message must be at most `MAX_SEND_BYTES` (base64 adds about a third), for drafts too, since `send_draft`
+  would refuse a bigger one. That check applies only when files from `outbox/` are attached, so a large draft made
+  elsewhere can still be updated. Any refusal stops the call: nothing is saved or sent.
+- **Types:** from the extension (nodemailer's `detectMimeType`), lower-cased; a type outside `application`, `audio`,
+  `font`, `image`, `model`, `text`, `video` (e.g. `message/rfc822` for `.eml`, which can't be base64-encoded) is
+  `application/octet-stream`. Every attached file is `Content-Disposition: attachment`, base64.
+- **Order:** the files are read before anything else in the call (and `send_email` reads them only after the
+  `ALLOW_SEND` check). The message, `send_email`'s size check and its Sent copy are all built from the same bytes;
+  nothing reads a file twice.
+- **update_draft keeping attachments** applies with or without `ATTACHMENT_DIR`: it reads no file, and before B10
+  `update_draft` silently dropped a draft's attachments. Kept attachments come from the stored message (mailparser):
+  filename without control characters, type kept if it is a bare `type/subtype` (else `application/octet-stream`),
+  disposition `inline` or `attachment`, and a Content-ID kept (printable, without `<>`) so an embedded image stays
+  embedded. The old draft is parsed with `keepCidLinks`, so its HTML keeps `cid:` links instead of data: URLs.
+- **Results:** `attachments: [{ name, size }]` on `create_draft`, `send_email` and `update_draft` when the argument is
+  given; `update_draft` without it gives `kept_attachments: [{ filename, size }]` when the draft had any.
+- **send_draft** refuses an `attachments` argument (it sends the draft as saved) instead of ignoring it.
+- **Test hook:** `config.outboxHook(stage, name)`, set only by tests on the config object (as `attachmentScanLimit`),
+  runs after the `lstat` (`checked`) and before the read (`opened`). On Windows a file that is open can't be replaced
+  (`EPERM`), so the "replaced after the checks" test proves the replacement on Linux and the refusal on Windows; file
+  symbolic links need a privilege on Windows, so that case runs where one can be made (junctions run everywhere).
+
 ## Review
