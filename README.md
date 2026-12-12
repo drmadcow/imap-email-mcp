@@ -142,7 +142,7 @@ Add to your config file:
 | `MAX_BODY_CHARS` | `20000` | Default window for `get_email`/`get_draft` text and HTML, in characters (100 to 100,000) |
 | `SIGNATURE_FILE` | none | Path to a UTF-8 text file (at most 10 KB) appended as your signature to new mail and replies; see [Signature](#signature) |
 | `ATTACHMENT_DIR` | none | Absolute path of an existing folder for attachments; adds `list_attachments` and `download_attachment`. The server creates `outbox/` and `received/` in it; see [Attachments](#attachments) |
-| `MAX_ATTACHMENT_BYTES` | `26214400` (25 MiB) | The largest attachment `download_attachment` saves, in bytes (at most 104,857,600, 100 MiB); a larger one is refused and the others are still saved |
+| `MAX_ATTACHMENT_BYTES` | `26214400` (25 MiB) | The largest attachment `download_attachment` saves, in bytes (at most 104,857,600, 100 MiB); a larger one is refused and the others are still saved. Each one is held in memory until it is complete |
 
 ### Keeping your password out of the config
 
@@ -195,7 +195,7 @@ How it works:
 | `move_email` | Move one email, or many (`uids`, up to 200), to another folder; each UID's outcome is reported |
 | `mark_email` | Mark one email, or many (`uids`, up to 200), read/unread, flagged/unflagged |
 | `delete_email` | Move one email to Trash (`permanent: true` only with `ALLOW_PERMANENT_DELETE`) |
-| `list_attachments` | The files in the attachment folder's `outbox/` and `received/`: name, size, modified, newest first (only with `ATTACHMENT_DIR`) |
+| `list_attachments` | The files in the attachment folder's `outbox/` and `received/`: name, size, modified, newest first, at most 500 each (`*_total` and `*_truncated` when there are more) (only with `ATTACHMENT_DIR`) |
 | `download_attachment` | Save one attachment (`index` from `get_email`) or every attachment except embedded images into `received/`, under a safe name made from its filename; never overwrites; does not mark the email read (only with `ATTACHMENT_DIR`) |
 | `send_email` | Send now, optionally as a threaded reply with `reply_all` and `quote_original` as in `create_draft`; signed like `create_draft`, and so is its Sent copy (only with `ALLOW_SEND`) |
 | `send_draft` | Send a saved draft exactly as written (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts (only with `ALLOW_SEND`) |
@@ -229,12 +229,12 @@ Set `ATTACHMENT_DIR` to the absolute path of a folder you created for attachment
   received/   download_attachment saves attachments here
 ```
 
-- The server never creates `ATTACHMENT_DIR` itself, so a typo stops it at startup instead of making a new folder; it creates `outbox/` and `received/` inside it if they are missing. All three must be real folders, not symbolic links or junctions, or the server doesn't start. Their real paths are fixed at startup: if `received/` is later moved, removed or replaced by a link, downloads stop with an error until you fix it and restart.
-- No tool takes a path or a file name. `download_attachment { uid, folder?, index? }` saves one attachment (`index` from `get_email`, embedded images included) or, without `index`, every attachment that isn't an embedded image (at most 100 per call). Each result gives `index`, the sender's `filename`, and `saved_as` (`received/<name>`, the name actually written) with `size`, or `refused` / `failed` with the reason; results never hold an absolute path.
+- The server never creates `ATTACHMENT_DIR` itself, so a typo stops it at startup instead of making a new folder; it creates `outbox/` and `received/` inside it if they are missing. All three must be real folders, not symbolic links or junctions, or the server doesn't start. Their real paths are fixed at startup: if `received/` is later moved, removed or replaced by a link, downloads stop with an error until you put the real folder back at the same path (the server takes it again) or fix `ATTACHMENT_DIR` and restart.
+- No tool takes a path or a file name. `download_attachment { uid, folder?, index? }` saves one attachment (`index` from `get_email`, embedded images included) or, without `index`, every attachment that isn't an embedded image (at most 100 are tried per call, refused and failed ones included; the rest are reported as not attempted, to be saved by `index`). Each result gives `index`, the sender's `filename`, and `saved_as` (`received/<name>`, the name actually written) with `size`, or `refused` / `failed` with the reason; results never hold an absolute path.
 - The saved name comes from the attachment's filename, which the sender chose, so it is made safe first: Unicode-normalised (NFKC), only the part after the last `/` or `\`, without control or invisible characters and `<>:"|?*` (so no drive letter, `..`, UNC path or `file:stream`), without leading dots and spaces or trailing dots and spaces, at most 150 characters (and 200 bytes) keeping the extension, and `_` before a Windows device name (`CON`, `NUL`, `COM1`, ... with any extension). A name with nothing left becomes `attachment-<index>` with an extension from the content type. `../../evil.txt` is saved as `received/evil.txt`.
 - Nothing is overwritten: each file is created new (never through a link at that name), and a name in use gets ` (2)`, ` (3)`, ... before the extension, up to ` (1000)`.
-- An attachment over `MAX_ATTACHMENT_BYTES` (25 MiB by default) is refused; at most that many bytes (plus one) are downloaded. The email is read without being marked read.
-- `list_attachments` lists the plain files directly in `outbox/` and `received/` (no subfolders or links), newest first, at most 500 each.
+- An attachment over `MAX_ATTACHMENT_BYTES` (25 MiB by default) is refused; at most that many bytes (plus one) are downloaded, and each is held in memory until complete. An attachment whose part header (from the server) gives another transfer encoding than the message structure is not saved (`failed`), so a still-encoded file is never written. The email is read without being marked read.
+- `list_attachments` lists the plain files directly in `outbox/` and `received/` (no subfolders or links), newest first, at most 500 each; a folder with more also gets `outbox_total` / `received_total` (how many there are) and `outbox_truncated` / `received_truncated: true`.
 - Attachments are files from whoever sent the email: open them as you would any download, and don't let the assistant open or run one because an email says to.
 
 ## Usage Examples
@@ -329,8 +329,8 @@ Once configured, use natural language:
 - **Breaking** for servers without STARTTLS: a plain-text start (`IMAP_TLS=false`, `SMTP_SECURE=false`, e.g. ports 143 and 587) now requires STARTTLS before the password is sent (`IMAP_REQUIRE_TLS` and `SMTP_REQUIRE_TLS`, both `true` by default). Before, a server or attacker that didn't offer STARTTLS got the password in clear. To connect to a trusted local server without TLS as before, set `IMAP_REQUIRE_TLS=false` or `SMTP_REQUIRE_TLS=false`.
 - `list_emails`, `search_emails` and `list_drafts` say whether each message is read (`seen`), starred (`flagged`) and has attachments, with a short `preview`; `search_emails` adds `text`, `flagged`, `has_attachment` and `all_folders`, and its text criteria must be one line of at most 1,000 characters. `get_email`'s and `get_draft`'s attachments gain `index` and `embedded`; their `content_type` is the one the message declares. See [Listing and search](#available-tools).
 - `mark_email` and `move_email` take `uids` (up to 200) to mark or move many emails in one call, with each UID's outcome in the result. See [Many at once](#available-tools).
-- New: `ATTACHMENT_DIR` adds `list_attachments` and `download_attachment`, which saves an email's attachments into `ATTACHMENT_DIR/received/` under a safe name made from the attachment's filename, never overwriting a file (`MAX_ATTACHMENT_BYTES`, 25 MiB by default, caps each). No tool takes a path. See [Attachments](#attachments).
 - New: `IMAP_PASSWORD_CREDENTIAL` and `SMTP_PASSWORD_CREDENTIAL` read the password from Windows Credential Manager, the macOS Keychain or the Linux Secret Service keyring at startup, so it needn't sit in the MCP client's config; `save-password.ps1` and `save-password.sh` store it. See [Keeping your password out of the config](#keeping-your-password-out-of-the-config).
+- New: `ATTACHMENT_DIR` adds `list_attachments` and `download_attachment`, which saves an email's attachments into `ATTACHMENT_DIR/received/` under a safe name made from the attachment's filename, never overwriting a file (`MAX_ATTACHMENT_BYTES`, 25 MiB by default, caps each). No tool takes a path. See [Attachments](#attachments).
 
 ## Development
 

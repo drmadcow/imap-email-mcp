@@ -4,10 +4,12 @@
 //   plain - "." separator, INBOX.Drafts/Sent/Trash, no SPECIAL-USE, UIDPLUS or MOVE
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import { SMTPServer } from 'smtp-server';
@@ -2535,9 +2537,13 @@ function b9Inbox() {
   ];
   return { messages: raws.map((raw) => ({ raw })) };
 }
+/** A message in Drafts (not INBOX), for download_attachment's folder argument. */
+const b9Draft = () => ({
+  messages: [{ raw: 'From: me@example.com\r\nSubject: b9 draft\r\nMessage-ID: <b9-d@example.com>\r\n' + mime('mixed', ['Content-Type: text/plain\r\n\r\nDraft', filePart('draft.pdf', 'IN-DRAFTS', 'application/pdf')]) }],
+});
 const B9_STORAGE = {
-  gmail: () => ({ INBOX: b9Inbox(), '': { separator: '/', folders: { '[Gmail]': { flags: ['\\Noselect'], folders: { Drafts: { 'special-use': '\\Drafts' } } } } } }),
-  plain: () => ({ INBOX: b9Inbox(), 'INBOX.': { separator: '.', folders: { Drafts: {} } } }),
+  gmail: () => ({ INBOX: b9Inbox(), '': { separator: '/', folders: { '[Gmail]': { flags: ['\\Noselect'], folders: { Drafts: { 'special-use': '\\Drafts', ...b9Draft() } } } } } }),
+  plain: () => ({ INBOX: b9Inbox(), 'INBOX.': { separator: '.', folders: { Drafts: b9Draft() } } }),
 };
 
 describe('safeFileName: an attachment filename becomes one safe name', () => {
@@ -2561,6 +2567,10 @@ describe('safeFileName: an attachment filename becomes one safe name', () => {
     const astral = safeFileName(`${'\u{1F600}'.repeat(100)}.png`, 0);
     assert.ok(Buffer.byteLength(astral) <= 200 && astral.endsWith('.png'), astral);
     assert.equal(safeFileName('x'.repeat(5000), 0), 'x'.repeat(150), 'no extension: cut at 150');
+    // Cut between grapheme clusters, never inside one: an x with a combining acute (no precomposed form, so NFKC keeps
+    // two code points, 3 bytes) and a thumbs-up with a skin-tone modifier (two code points, 8 bytes)
+    assert.equal(safeFileName(`aa${'x\u0301'.repeat(100)}.txt`, 0), `aa${'x\u0301'.repeat(64)}.txt`, 'the accent is not cut off');
+    assert.equal(safeFileName(`${'\u{1F44D}\u{1F3FD}'.repeat(100)}.png`, 0), `${'\u{1F44D}\u{1F3FD}'.repeat(24)}.png`, 'the modifier is not cut off');
     const longExt = safeFileName(`a.${'e'.repeat(300)}`, 0);
     assert.equal([...longExt].length, 150, 'a 300-character "extension" is not kept whole');
     for (const [name] of HOSTILE) {
@@ -2605,6 +2615,7 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(Object.keys(download.inputSchema.properties).sort(), ['folder', 'index', 'uid']);
       assert.deepEqual(tools.find((t) => t.name === 'list_attachments').inputSchema.properties, {});
       assert.match(download.description, /refused \(over the size limit, 2000 bytes\)/);
+      assert.match(download.description, /At most 100 attachments are tried per call \(saved, refused or failed\)/);
     });
 
     it('saves every hostile name inside received/ under its safe name, and nothing anywhere else', async () => {
@@ -2668,6 +2679,13 @@ for (const layout of Object.keys(LAYOUTS)) {
       const fwd = await call(mcp, 'download_attachment', { uid: 7 });
       assert.equal(fwd[0].saved_as, 'received/attachment-0.eml');
       assert.match(readFileSync(received('attachment-0.eml'), 'utf8'), /Subject: inner/);
+    });
+
+    it('saves from the folder given, not only INBOX', async () => {
+      const drafts = LAYOUTS[layout].drafts;
+      assert.deepEqual(await call(mcp, 'download_attachment', { uid: 1, folder: drafts }), [{ index: 0, filename: 'draft.pdf', saved_as: 'received/draft.pdf', size: 9 }]);
+      assert.equal(readFileSync(received('draft.pdf'), 'utf8'), 'IN-DRAFTS');
+      assert.match((await call(mcp, 'download_attachment', { uid: 2, folder: drafts })).error, new RegExp(`No message with UID 2 in "${drafts.replace(/[[\]]/g, '\\$&')}"`));
     });
 
     it('saves at most 100 per call; the rest are left for index', async () => {
@@ -2753,6 +2771,15 @@ describe('attachment folder: startup and changes after it (B9)', () => {
     assert.match(check(ok.dir, { MAX_ATTACHMENT_BYTES: '0' }).join('\n'), /MAX_ATTACHMENT_BYTES must be a positive whole number/);
     assert.match(check(ok.dir, { MAX_ATTACHMENT_BYTES: String(100 * 1024 * 1024 + 1) }).join('\n'), /MAX_ATTACHMENT_BYTES must be at most 104857600/);
     assert.deepEqual(check(ok.dir, { MAX_ATTACHMENT_BYTES: String(100 * 1024 * 1024) }), []);
+
+    // With another problem the server won't start: ATTACHMENT_DIR is checked, but nothing is created in it
+    const untouched = fresh();
+    assert.deepEqual(check(untouched.dir, { MAX_ATTACHMENT_BYTES: '0' }), ['MAX_ATTACHMENT_BYTES must be a positive whole number (got "0")']);
+    assert.deepEqual(tree(untouched.dir), [], 'no outbox/ or received/ made');
+    assert.deepEqual(check(missing, { MAX_BODY_CHARS: '5' }).slice(-1), [`ATTACHMENT_DIR "${missing}" does not exist`], 'still checked');
+    assert.deepEqual(check(link, { MAX_BODY_CHARS: '5' }).slice(-1), [`ATTACHMENT_DIR "${link}" is a symbolic link or junction; it must be a real folder`]);
+    assert.deepEqual(check(untouched.dir), []);
+    assert.deepEqual(tree(untouched.dir), ['outbox', 'received'], 'made once the rest is good');
   });
 
   it('without ATTACHMENT_DIR the tools are absent and refused', async () => {
@@ -2796,12 +2823,13 @@ describe('attachment folder: startup and changes after it (B9)', () => {
       renameSync(receivedDir, moved);
       symlinkSync(target, receivedDir, 'junction');
       const res = await call(mcp, 'download_attachment', { uid: 2, index: 1 });
-      assert.match(res.error, /received\/ is no longer the folder the server started with/);
+      assert.match(res.error, /received\/ is no longer the folder the server started with \(received is a symbolic link or junction; it must be a real folder\)/);
+      assert.match(res.error, /Put the real folder back at ATTACHMENT_DIR's received\/ \(the server takes it again at the same path\), or fix ATTACHMENT_DIR and restart the server\.$/);
       assert.deepEqual(readdirSync(target), [], 'nothing written through the junction');
       assert.match((await call(mcp, 'list_attachments')).error, /received\/ is no longer the folder/);
       // Removed altogether
       rmSync(receivedDir, { recursive: true, force: true });
-      assert.match((await call(mcp, 'download_attachment', { uid: 2 })).error, /no longer the folder the server started with/);
+      assert.match((await call(mcp, 'download_attachment', { uid: 2 })).error, /no longer the folder the server started with \(received does not exist\)/);
       // A real folder again at the same path, but not the one found at startup
       mkdirSync(receivedDir);
       // A new real folder at the same path resolves to the same real path, so it is received/ again
@@ -2810,5 +2838,129 @@ describe('attachment folder: startup and changes after it (B9)', () => {
       await mcp.close();
       await new Promise((resolve) => imap.close(resolve));
     }
+  });
+
+  /** An MCP client on a hoodiecrow (gmail layout) holding `inbox`, ATTACHMENT_DIR at a fresh root; `fn(mcp, root)`. */
+  async function withAttachments(inbox, extraPlugins, fn) {
+    const r = fresh();
+    const imap = hoodiecrow({ storage: { INBOX: inbox, '': { separator: '/', folders: {} } }, plugins: [...LAYOUTS.gmail.plugins, ...extraPlugins] });
+    await new Promise((resolve) => imap.listen(0, '127.0.0.1', resolve));
+    const mcp = await connectMcp(envFor(imap.address().port, { ATTACHMENT_DIR: r.dir }));
+    try {
+      await fn(mcp, r);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => imap.close(resolve));
+    }
+  }
+
+  it('a server that answers BODY[n.MIME] empty: an encoded attachment is not saved still encoded; an unencoded one is saved', async () => {
+    // Every part-header section is asked from an offset past its end, so the server answers it empty (as some do)
+    const emptyMime = (server) => {
+      const original = server.getCommandHandler('UID FETCH');
+      server.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
+        const items = parsed.attributes?.[1];
+        for (const item of Array.isArray(items) ? items : [items]) {
+          if (item?.section?.length && /\.MIME$/i.test(String(item.section[0].value))) item.partial = [100000000, 1];
+        }
+        return original(connection, parsed, data, callback);
+      });
+    };
+    const raw =
+      'From: s@example.com\r\nSubject: enc\r\nMessage-ID: <enc@example.com>\r\n' +
+      mime('mixed', [
+        'Content-Type: text/plain\r\n\r\nEnc',
+        filePart('b64.bin', 'BASE64-BYTES'),
+        'Content-Type: text/plain\r\nContent-Disposition: attachment; filename="qp.txt"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=C3=A9 =3D',
+        'Content-Type: text/plain\r\nContent-Disposition: attachment; filename="plain.txt"\r\n\r\nplain text',
+      ]);
+    await withAttachments({ messages: [{ raw }] }, [emptyMime], async (mcp, r) => {
+      const res = await call(mcp, 'download_attachment', { uid: 1 });
+      assert.ok(Array.isArray(res), JSON.stringify(res));
+      const why = (enc) =>
+        `not saved: the server's header for it gives none as its transfer encoding but its structure gives ${enc}, so its bytes could not be decoded safely`;
+      assert.deepEqual(res[0], { index: 0, filename: 'b64.bin', failed: why('base64') });
+      assert.deepEqual(res[1], { index: 1, filename: 'qp.txt', failed: why('quoted-printable') });
+      assert.deepEqual(res[2], { index: 2, filename: 'plain.txt', saved_as: 'received/plain.txt', size: 10 });
+      assert.deepEqual(readdirSync(join(r.dir, 'received')), ['plain.txt'], 'no still-encoded file written');
+      assert.equal(readFileSync(join(r.dir, 'received', 'plain.txt'), 'utf8'), 'plain text');
+    });
+  });
+
+  it("a file created in received/ that resolves elsewhere, or can't be resolved, is removed again: no empty file is left", async () => {
+    await withAttachments(b9Inbox(), [], async (mcp, r) => {
+      await call(mcp, 'list_attachments'); // makes outbox/ and received/ (no validateConfig here)
+      const receivedDir = realpathSync.native(join(r.dir, 'received'));
+      const elsewhere = join(r.base, 'elsewhere');
+      mkdirSync(elsewhere);
+      // The server's post-create check sees the new file somewhere else (as when received/ is swapped for a link
+      // between the folder check and the create), or can't resolve it at all
+      const original = realpathSync.native;
+      let mode;
+      realpathSync.native = (path, ...rest) => {
+        const real = original(path, ...rest);
+        if (mode && basename(real) === 'x.pdf' && dirname(real) === receivedDir) {
+          if (mode === 'throw') throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' });
+          return join(elsewhere, 'x.pdf');
+        }
+        return real;
+      };
+      let moved;
+      let unchecked;
+      try {
+        mode = 'elsewhere';
+        moved = await call(mcp, 'download_attachment', { uid: 2, index: 1 });
+        mode = 'throw';
+        unchecked = await call(mcp, 'download_attachment', { uid: 2, index: 1 });
+      } finally {
+        realpathSync.native = original;
+      }
+      assert.match(moved[0].failed, /received\/ is no longer the folder the server started with \(a file created in it resolved to another folder\)/);
+      assert.deepEqual(unchecked, [{ index: 1, filename: 'x.pdf', failed: 'could not check received/x.pdf (EIO)' }]);
+      assert.deepEqual(readdirSync(join(r.dir, 'received')), [], 'no empty x.pdf left behind');
+      assert.deepEqual(readdirSync(elsewhere), []);
+      assert.deepEqual((await call(mcp, 'download_attachment', { uid: 2, index: 1 })).map((x) => x.saved_as), ['received/x.pdf']);
+    });
+  });
+
+  it('list_attachments over 500 files in a folder: the newest 500, with outbox_total and outbox_truncated', async () => {
+    const r = fresh();
+    const mcp = await connectMcp(envFor(1, { ATTACHMENT_DIR: r.dir }));
+    try {
+      // No validateConfig here: the first call makes outbox/ and received/
+      assert.deepEqual(await call(mcp, 'list_attachments'), { outbox: [], received: [] });
+      const outbox = join(r.dir, 'outbox');
+      for (let n = 0; n < 500; n++) writeFileSync(join(outbox, `f${n}.txt`), 'x');
+      writeFileSync(join(outbox, 'oldest.txt'), 'x');
+      utimesSync(join(outbox, 'oldest.txt'), new Date('2020-01-01T00:00:00Z'), new Date('2020-01-01T00:00:00Z'));
+      const res = await call(mcp, 'list_attachments');
+      assert.equal(res.outbox.length, 500);
+      assert.equal(res.outbox_total, 501);
+      assert.equal(res.outbox_truncated, true);
+      assert.ok(!res.outbox.some((f) => f.name === 'oldest.txt'), 'the oldest is the one left out');
+      assert.deepEqual(res.received, []);
+      assert.equal(res.received_total, undefined);
+      assert.equal(res.received_truncated, undefined);
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('index.js says attachments are enabled at startup', async () => {
+    const r = fresh();
+    const env = { ...process.env, IMAP_HOST: '127.0.0.1', IMAP_USER: 'u', IMAP_PASSWORD: 'p', ATTACHMENT_DIR: r.dir };
+    for (const k of ['ALLOW_SEND', 'ALLOW_PERMANENT_DELETE', 'IMAP_PASSWORD_CREDENTIAL', 'SMTP_PASSWORD_CREDENTIAL', 'SMTP_PASSWORD', 'MAX_ATTACHMENT_BYTES']) delete env[k];
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../index.js', import.meta.url))], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => {
+      stderr += d;
+      if (/running on stdio/.test(stderr)) child.stdin.end();
+    });
+    const guard = setTimeout(() => child.kill(), 60000);
+    const code = await new Promise((resolve) => child.on('exit', resolve));
+    clearTimeout(guard);
+    assert.equal(code, 0, stderr);
+    assert.match(stderr, /running on stdio \(enabled: attachments\)/);
+    assert.deepEqual(tree(r.dir), ['outbox', 'received']);
   });
 });
