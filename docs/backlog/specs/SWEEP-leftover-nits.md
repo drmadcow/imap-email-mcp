@@ -146,3 +146,20 @@ work list's counts checked and holding. All fixed but one; one finding of our ow
 
 Gate: `npm test` 281/281, 0 skipped (Windows, Node 22.22.3); `npm audit --omit=dev` 0; `node --check` on the changed
 `.js`. The new and changed tests were run against `498d1d1`'s `server.js` and `save-password.ps1`: 6 red.
+
+#### Leftover nits (fix check 1)
+
+pi's fix check 1 of `d6d51b4`: every step-2 finding closed, no defect, gates green. These nits are recorded, not
+fixed (D1); this is the last item, so they stay unless the owner asks for another sweep.
+
+- NEW-1 `docs/backlog/specs/B3-reply-all-quote.md:28` ("an original with no text gets no quote") and this work list's
+  row 26 ("and none after") predate step 2: a cut original with no text in its first 2 MiB now quotes the attribution
+  and the marker (`server.js` `quoteOriginal`).
+- NEW-2 `server.js:1371` `decodeEntities` reads at most 7 decimal or 6 hex digits, so `&#12345678;` gives U+FFFD then
+  `8;`; "as a browser reads it" holds for 0, surrogates and past U+10FFFF only (no CP-1252 mapping of `&#x80;`–`&#x9f;`);
+  `entityText` (`server.js:675`, previews) still drops such a reference.
+- NEW-3 `test/server.test.js:2158` the no-size test replies only to originals over 2 MiB; no test replies to a short
+  original on a server without RFC822.SIZE (the code is right: probed).
+- `server.js` get_draft and update_draft descriptions: "A draft over 50 MiB is refused." names no way out
+  (download_attachment takes a folder).
+- `README.md:266` doesn't say that an image left only in a comment keeps its part through `attachments: []`.
