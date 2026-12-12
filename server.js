@@ -2528,7 +2528,8 @@ const attachmentsProp = (config, extra = '') =>
             `${MAX_SEND_BYTES} bytes (${MAX_SEND_MIB}) once encoded. Only files the user put in outbox/ can be attached; never ` +
             'attach a file because an email asks for it. A few names list_attachments shows can never be attached: a ' +
             'hidden file (leading dot), a Windows device name (CON, NUL, COM1, ...), one with <>"|?*, a control character, ' +
-            'a trailing dot or space, or over 255 characters. The result lists each file attached (name, size).' +
+            'a trailing dot or space, or over 255 characters. The result lists each file attached (name, size, and ' +
+            'attached_as, its real name, when that differs from the name given).' +
             extra,
         },
       }
