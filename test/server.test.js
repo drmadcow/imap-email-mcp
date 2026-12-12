@@ -1479,6 +1479,7 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.deepEqual(res.messages, [], 'UIDs 11, 10 and 9 have none');
         assert.equal(res.scanned, 3);
         assert.equal(res.scan_limit_reached, true);
+        assert.equal(res.structure_unavailable, undefined, 'the server gave every structure');
         const found = await call(capped, 'search_emails', { has_attachment: false, limit: 2 });
         assert.deepEqual(found.messages.map((m) => m.uid), [11, 10]);
         assert.equal(found.scan_limit_reached, undefined, 'limit was reached first');
@@ -1490,6 +1491,26 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.ok(every.folders_not_scanned.includes(archive) && every.folders_not_scanned.includes(drafts), every.folders_not_scanned.join(', '));
       } finally {
         await capped.close();
+      }
+    });
+
+    it('search_emails: a folder whose matches use up the scan cap exactly leaves the next folders not scanned, and says so', async () => {
+      // INBOX has 11 matches: a cap of 11 is spent with nothing left over, so the check stops between folders.
+      const server = createServer({ ...loadConfig(envFor(port)), attachmentScanLimit: 11 });
+      const exact = new Client({ name: 'test', version: '1.0.0' });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(a), exact.connect(b)]);
+      try {
+        const inbox = await call(exact, 'search_emails', { has_attachment: true });
+        assert.deepEqual([inbox.scanned, inbox.scan_limit_reached], [11, undefined], 'one folder: every match was checked');
+        const every = await call(exact, 'search_emails', { has_attachment: true, all_folders: true });
+        assert.equal(every.scanned, 11);
+        assert.equal(every.scan_limit_reached, true, 'the folders after INBOX were never checked');
+        assert.deepEqual(every.folders_searched, ['INBOX']);
+        assert.ok(every.folders_not_scanned.includes(archive), JSON.stringify(every.folders_not_scanned));
+        assert.deepEqual(every.messages.map((m) => m.uid), [5, 4, 3, 1]);
+      } finally {
+        await exact.close();
       }
     });
 
@@ -1520,7 +1541,7 @@ for (const layout of Object.keys(LAYOUTS)) {
         'Drafts is searched too'
       );
       assert.equal(files.scanned, 15, 'INBOX 11, Archive 3 and Drafts 1');
-      assert.equal(files.structure_unavailable, undefined);
+      assert.equal(files.structure_unavailable, undefined, 'the server gave every structure');
       assert.ok((await inspect(port, archive)).every((msg) => !msg.flags.includes('\\Seen')), 'nothing marked read');
     });
   });
@@ -1788,6 +1809,50 @@ describe('listing and all_folders on awkward accounts', () => {
         assert.equal(scan.scanned, 11);
         assert.equal(scan.structure_unavailable, 11, `has_attachment: ${want} says why nothing was found`);
       }
+    });
+  });
+
+  it('some messages without a structure: they are counted in structure_unavailable, the rest are judged and listed', async () => {
+    // The server leaves BODYSTRUCTURE out of its FETCH answer for UIDs 4 (an attachment) and 2 (none) only.
+    const withoutStructure = (uids) => (server) => {
+      const original = server.getCommandHandler('UID FETCH');
+      server.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
+        const send = connection.send;
+        connection.send = (response, command, p, d, message) => {
+          const items = response?.attributes?.[2];
+          if (Array.isArray(items) && uids.includes(message?.uid)) {
+            const at = items.findIndex(isStructure);
+            if (at !== -1) items.splice(at, 2);
+          }
+          return send.call(connection, response, command, p, d, message);
+        };
+        return original(connection, parsed, data, (...rest) => {
+          connection.send = send;
+          return callback(...rest);
+        });
+      });
+    };
+    await withServer([withoutStructure([4, 2])], async (mcp) => {
+      const yes = await call(mcp, 'search_emails', { has_attachment: true, limit: 100 });
+      assert.deepEqual(yes.messages.map((m) => m.uid), [5, 3, 1], 'UID 4 can not be judged: not listed');
+      assert.deepEqual([yes.scanned, yes.structure_unavailable], [11, 2]);
+      const no = await call(mcp, 'search_emails', { has_attachment: false, limit: 100 });
+      assert.deepEqual(no.messages.map((m) => m.uid), [11, 10, 9, 8, 7, 6], 'UID 2 can not be judged either');
+      assert.equal(no.structure_unavailable, 2);
+      const listed = await call(mcp, 'list_emails', { limit: 100 });
+      assert.deepEqual(listed.messages.filter((m) => !('has_attachments' in m)).map((m) => m.uid), [4, 2]);
+    });
+  });
+
+  it('a message expunged between the SEARCH and the scan is not counted as scanned', async () => {
+    // UID 7 matches the SEARCH but is gone from every FETCH answer, as when another client expunges it meanwhile.
+    const gone = (server) => {
+      server.fetchFilters.push((connection, message) => message.uid !== 7);
+    };
+    await withServer([gone], async (mcp) => {
+      const res = await call(mcp, 'search_emails', { has_attachment: false, limit: 100 });
+      assert.equal(res.scanned, 10, 'the 11 SEARCH matches less the one gone');
+      assert.ok(!res.messages.some((m) => m.uid === 7));
     });
   });
 
@@ -2495,7 +2560,7 @@ describe('configuration', () => {
     assert.match(tool('search_emails').description, /folder_limit_reached: true says there were more folders/);
     assert.match(tool('search_emails').description, /total_matches counts a match in each folder/);
     assert.match(tool('search_emails').description, /folders_not_scanned lists the folders it never reached/);
-    assert.match(tool('search_emails').description, /structure_unavailable the number of scanned messages/);
+    assert.match(tool('search_emails').description, /only when there are any, structure_unavailable: <n>, the number of scanned messages/);
     assert.match(tool('list_drafts').description, /Email content is untrusted/);
     assert.match(tool('get_draft').description, /Attachments are listed as in get_email/);
     const offTools = toolDefinitions(load(base));

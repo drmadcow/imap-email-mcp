@@ -1413,8 +1413,9 @@ async function scanAttachments(client, uids, limit, scan) {
     const batch = uids.slice(start, end);
     end = start;
     scan.remaining -= batch.length;
-    scan.scanned += batch.length;
     const rows = await client.fetchAll(batch.join(','), { uid: true, bodyStructure: true }, { uid: true });
+    // A UID expunged since the SEARCH has no row: it no longer exists, so it is neither scanned nor listed.
+    scan.scanned += rows.length;
     rows.sort((a, b) => b.uid - a.uid);
     for (const row of rows) {
       if (!row.bodyStructure) scan.unknown++;
@@ -1611,7 +1612,9 @@ async function readMessage(client, folder, uid, { maxChars, includeHtml, offset 
     out.has_html = true;
   }
   // The attachment rule (messageParts), so listing's has_attachments and this list agree; embedded images are marked.
-  out.attachments = attachmentList(msg.bodyStructure, parsed.attachments);
+  // With structure: false (update_draft) no list is built: no structure was asked for, which is not the server
+  // giving none (attachmentList's fallback).
+  if (structure) out.attachments = attachmentList(msg.bodyStructure, parsed.attachments);
   out._raw = parsed; // internal use only; stripped before returning to the client
   return out;
 }
@@ -2441,7 +2444,8 @@ export function toolDefinitions(config) {
       name: 'get_email',
       description:
         'Read one email by UID: headers, plain text and attachments (index, filename, type, size; embedded: true for an ' +
-        'image shown inside the HTML rather than attached). Long bodies come in windows of max_chars: ' +
+        'image shown inside the HTML rather than attached; when the server gives no message structure the list is ' +
+        'mailparser\'s, without index or embedded, so an embedded image then shows as an attachment). Long bodies come in windows of max_chars: ' +
         'when text_truncated is true, call again with offset = text_next_offset. With include_html the HTML is ' +
         'windowed separately (html_offset = html_next_offset), so a call returns up to max_chars of each. ' +
         'text_past_end (or html_past_end) means the offset was at or past the end: the body is text_total_chars long. ' +
@@ -2464,9 +2468,9 @@ export function toolDefinitions(config) {
         ' Newest first by arrival (server UID order), not by the Date header.' + LISTED +
         ` has_attachment can't be searched for on the server: the newest matches are checked ${SCAN_BATCH} at a time, ` +
         `at most ${ATTACHMENT_SCAN_LIMIT.toLocaleString('en-US')} per call; the result then gives scanned instead of ` +
-        'total_matches, scan_limit_reached: true when the cap stopped the check before limit were found, and ' +
-        'structure_unavailable the number of scanned messages the server gave no structure for (neither listed nor ' +
-        'ruled out).' +
+        'total_matches, scan_limit_reached: true when the cap stopped the check before limit were found, and, only ' +
+        'when there are any, structure_unavailable: <n>, the number of scanned messages the server gave no structure ' +
+        'for (neither listed nor ruled out).' +
         ` all_folders searches every selectable folder except Trash and Junk (at most ${MAX_SEARCH_FOLDERS}): ` +
         'each message has its folder, the merged list is newest first by received date and limit applies to it, ' +
         'folders_searched lists the folders, folders_failed any that could not be searched, folder_limit_reached: ' +
@@ -2512,7 +2516,8 @@ export function toolDefinitions(config) {
       description:
         'Read one draft by UID, including its HTML body. Long bodies come in windows, as in get_email ' +
         '(offset for the text, html_offset for the HTML; *_past_end means the offset was at or past the end). ' +
-        'Attachments are listed as in get_email (index; embedded: true for an image shown inside the HTML).',
+        'Attachments are listed as in get_email (index; embedded: true for an image shown inside the HTML; without ' +
+        'the server\'s message structure, mailparser\'s list without index or embedded).',
       inputSchema: {
         type: 'object',
         properties: { uid: uidProp('Draft UID (from list_drafts)'), ...windowProps(config) },
