@@ -87,6 +87,8 @@ Leftover nits from PR #1's last fix check (16) are listed below under `Leftover 
 
 ## Leftover nits sweep (after the last item)
 
+Spec: [SWEEP](specs/SWEEP-leftover-nits.md) · Status: PR #14
+
 One branch off the last approved item, one PR: fix every line under a `Leftover nits` heading (PR #1's above, and each spec's review section), or record why not. It gets the same review: its first review's nits are fixed, and the same rule applies after a fix check.
 
 - D14: set the version to 2.1.0 (package.json, package-lock.json, server.js VERSION, a test that they match, README).
