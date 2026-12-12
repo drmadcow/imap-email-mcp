@@ -48,7 +48,7 @@ import MailComposer from 'nodemailer/lib/mail-composer';
 import addressparser from 'nodemailer/lib/addressparser';
 import { detectExtension, detectMimeType } from 'nodemailer/lib/mime-funcs/mime-types';
 
-export const VERSION = '2.0.1';
+export const VERSION = '2.1.0';
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
