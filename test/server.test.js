@@ -267,6 +267,9 @@ async function call(client, name, args = {}) {
   }
 }
 
+/** `s` as a literal inside a RegExp: every character RegExp treats specially is escaped. */
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 /** `s` cut after 80 grapheme clusters (an emoji or an accented letter is never split), "..." marking a cut. */
@@ -307,7 +310,7 @@ async function assertQuotesValue(mcp, tool, field, value) {
   const found = (await mcp.listTools()).tools.find((t) => t.name === tool);
   assert.ok(found, `${tool} must be in the tool list`);
   assert.ok(typeof field === 'string' && typeof value === 'string', `${tool}: field and value must be strings, got field ${showArg(field)} and value ${showArg(value)}`);
-  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escaped = escapeRegExp(field);
   const hits = [...found.description.matchAll(new RegExp(`${escaped} of "([^"]+)"`, 'g'))];
   assert.equal(hits.length, 1, `${tool}'s description must quote the flagged ${field} exactly once; found ${hits.length}: ${JSON.stringify(hits.map((m) => m[1]))}`);
   const key = hits[0][1];
@@ -3189,14 +3192,14 @@ for (const layout of Object.keys(LAYOUTS)) {
       const drafts = LAYOUTS[layout].drafts;
       assert.deepEqual(await call(mcp, 'download_attachment', { uid: 1, folder: drafts }), [{ index: 0, filename: 'draft.pdf', saved_as: 'received/draft.pdf', size: 9 }]);
       assert.equal(readFileSync(received('draft.pdf'), 'utf8'), 'IN-DRAFTS');
-      assert.match((await call(mcp, 'download_attachment', { uid: 2, folder: drafts })).error, new RegExp(`No message with UID 2 in "${drafts.replace(/[[\]]/g, '\\$&')}"`));
+      assert.match((await call(mcp, 'download_attachment', { uid: 2, folder: drafts })).error, new RegExp(`No message with UID 2 in "${escapeRegExp(drafts)}"`));
     });
 
     it('saves at most 100 per call; the rest are left for index', async () => {
       const res = await call(mcp, 'download_attachment', { uid: 8 });
       assert.equal(res.length, MANY);
       assert.ok(res.slice(0, 100).every((r) => r.saved_as), 'the first 100 saved');
-      assert.deepEqual(res[100], { index: 100, filename: 'm100.txt', failed: 'not attempted: at most 100 per call; save it with index' });
+      assert.deepEqual(res[100], { index: 100, filename: 'm100.txt', failed: 'not attempted: at most 100 are tried per call; save it with index' });
       assert.ok(!existsSync(received('m100.txt')));
       assert.equal((await call(mcp, 'download_attachment', { uid: 8, index: 100 }))[0].saved_as, 'received/m100.txt');
     });
@@ -3338,6 +3341,20 @@ describe('attachment folder: startup and changes after it (B9)', () => {
       mkdirSync(receivedDir);
       // A new real folder at the same path resolves to the same real path, so it is received/ again
       assert.deepEqual((await call(mcp, 'download_attachment', { uid: 2 })).map((x) => x.saved_as), ['received/x.pdf']);
+      // ATTACHMENT_DIR itself moved after startup: the error and its advice name ATTACHMENT_DIR, not received/
+      const movedRoot = `${r.dir}-moved`;
+      renameSync(r.dir, movedRoot);
+      try {
+        const gone = await call(mcp, 'download_attachment', { uid: 2 });
+        assert.equal(
+          gone.error,
+          'Error: ATTACHMENT_DIR is no longer the folder the server started with (ATTACHMENT_DIR does not exist), so nothing more was done with its received/. Put the real folder back at ATTACHMENT_DIR\'s path (the server takes it again there), or fix ATTACHMENT_DIR and restart the server.'
+        );
+        assert.match((await call(mcp, 'list_attachments')).error, /^Error: ATTACHMENT_DIR is no longer the folder .* nothing more was done with its outbox\//);
+      } finally {
+        renameSync(movedRoot, r.dir);
+      }
+      assert.ok(Array.isArray(await call(mcp, 'download_attachment', { uid: 2 })), 'back at its path, it is ATTACHMENT_DIR again');
     } finally {
       await mcp.close();
       await new Promise((resolve) => imap.close(resolve));
@@ -3345,11 +3362,11 @@ describe('attachment folder: startup and changes after it (B9)', () => {
   });
 
   /** An MCP client on a hoodiecrow (gmail layout) holding `inbox`, ATTACHMENT_DIR at a fresh root; `fn(mcp, root)`. */
-  async function withAttachments(inbox, extraPlugins, fn) {
+  async function withAttachments(inbox, extraPlugins, fn, env = {}) {
     const r = fresh();
     const imap = hoodiecrow({ storage: { INBOX: inbox, '': { separator: '/', folders: {} } }, plugins: [...LAYOUTS.gmail.plugins, ...extraPlugins] });
     await new Promise((resolve) => imap.listen(0, '127.0.0.1', resolve));
-    const mcp = await connectMcp(envFor(imap.address().port, { ATTACHMENT_DIR: r.dir }));
+    const mcp = await connectMcp(envFor(imap.address().port, { ATTACHMENT_DIR: r.dir, ...env }));
     try {
       await fn(mcp, r);
     } finally {
@@ -3389,6 +3406,15 @@ describe('attachment folder: startup and changes after it (B9)', () => {
       assert.deepEqual(readdirSync(join(r.dir, 'received')), ['plain.txt'], 'no still-encoded file written');
       assert.equal(readFileSync(join(r.dir, 'received', 'plain.txt'), 'utf8'), 'plain text');
     });
+    // A base64 part over the limit once decoded (2,100 bytes; not over by the 90% estimate, so it is fetched) is
+    // refused with the limit, as it would be with the header; one under it still fails as not decodable.
+    const sized = 'From: s@example.com\r\nSubject: enc size\r\nMessage-ID: <encsize@example.com>\r\n' +
+      mime('mixed', ['Content-Type: text/plain\r\n\r\nEnc', filePart('over.bin', 'o'.repeat(2100)), filePart('under.bin', 'u'.repeat(1900))]);
+    await withAttachments({ messages: [{ raw: sized }] }, [emptyMime], async (mcp) => {
+      const res = await call(mcp, 'download_attachment', { uid: 1 });
+      assert.deepEqual(res[0], { index: 0, filename: 'over.bin', refused: 'it is about 2100 bytes; the most is 2000 bytes (MAX_ATTACHMENT_BYTES)' });
+      assert.match(res[1].failed, /^not saved: the server's header for it gives none/);
+    }, { MAX_ATTACHMENT_BYTES: '2000' });
   });
 
   it("a file created in received/ that resolves elsewhere, or can't be resolved, is removed again: no empty file is left", async () => {
@@ -3832,7 +3858,7 @@ describe('attachments: what is never attached (B10)', () => {
   });
 
   it('refuses what is not a regular file of its own directly in outbox/', async () => {
-    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const esc = escapeRegExp;
     const outboxFile = (name, why) => new RegExp(`^Error: outbox/${esc(name)} ${why}; nothing was saved or sent$`);
     await refused(['inbound.txt'], outboxFile('inbound.txt', 'does not exist \\(see list_attachments\\)'));
     await refused(['nope.txt'], outboxFile('nope.txt', 'does not exist \\(see list_attachments\\)'));

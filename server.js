@@ -831,23 +831,34 @@ function attachmentFolders(config) {
 
 /** A folder that is no longer the one found at startup (moved, removed, unreadable, or replaced by a link or junction). */
 class FolderChanged extends Error {}
-const folderChanged = (sub, reason) =>
-  `The attachment folder's ${sub}/ is no longer the folder the server started with (${reason}), so nothing more was ` +
-  `done with it. Put the real folder back at ATTACHMENT_DIR's ${sub}/ (the server takes it again at the same path), ` +
-  'or fix ATTACHMENT_DIR and restart the server.';
+/**
+ * The error for a changed folder. `root`: the reason is ATTACHMENT_DIR itself, so the advice names it, not `sub`/.
+ */
+const folderChanged = (sub, reason, { root = false } = {}) =>
+  root
+    ? `ATTACHMENT_DIR is no longer the folder the server started with (${reason}), so nothing more was done with its ` +
+      `${sub}/. Put the real folder back at ATTACHMENT_DIR's path (the server takes it again there), or fix ` +
+      'ATTACHMENT_DIR and restart the server.'
+    : `The attachment folder's ${sub}/ is no longer the folder the server started with (${reason}), so nothing more was ` +
+      `done with it. Put the real folder back at ATTACHMENT_DIR's ${sub}/ (the server takes it again at the same path), ` +
+      'or fix ATTACHMENT_DIR and restart the server.';
 
 /** `sub` (outbox or received) is still a real folder at the real path found at startup, and so is ATTACHMENT_DIR. */
 function checkFolder(folders, sub) {
   let reason;
+  let root = true;
   try {
     requireRealFolder(folders.rootPath, 'ATTACHMENT_DIR');
-    requireRealFolder(folders[`${sub}Path`], sub);
     if (realpathSync.native(folders.rootPath) !== folders.root) reason = "ATTACHMENT_DIR's real path is not the one found at startup";
-    else if (realpathSync.native(folders[`${sub}Path`]) !== folders[sub]) reason = `${sub}'s real path is not the one found at startup`;
+    else {
+      root = false;
+      requireRealFolder(folders[`${sub}Path`], sub);
+      if (realpathSync.native(folders[`${sub}Path`]) !== folders[sub]) reason = `${sub}'s real path is not the one found at startup`;
+    }
   } catch (err) {
     reason = err.message;
   }
-  if (reason) throw new FolderChanged(folderChanged(sub, reason));
+  if (reason) throw new FolderChanged(folderChanged(sub, reason, { root }));
 }
 
 /** A Windows reserved device name, with or without an extension (COM¹ and the like are COM1 after NFKC). */
@@ -1081,7 +1092,11 @@ async function saveAttachment(client, folders, uid, a, max) {
   try {
     data = await fetchAttachment(client, uid, a, max);
   } catch (err) {
-    if (err instanceof EncodingMismatch) return { ...entry, failed: `not saved: ${err.message}` };
+    if (err instanceof EncodingMismatch) {
+      // Its bytes can't be decoded here, but a base64 part's structure size measures it: over the limit is a refusal.
+      if (decodingOf(a.encoding) === 'base64' && decodedSize(a) > max) return { ...entry, refused: `it is about ${decodedSize(a)} bytes; ${limit}` };
+      return { ...entry, failed: `not saved: ${err.message}` };
+    }
     return { ...entry, failed: `could not be downloaded (${err.message})` };
   }
   if (!data) return { ...entry, failed: 'the server returned no content for it' };
@@ -2876,7 +2891,7 @@ export const handlers = {
       for (const a of chosen) {
         const entry = { index: a.index, ...(a.filename !== undefined ? { filename: a.filename } : {}) };
         if (stopped) results.push({ ...entry, failed: stopped });
-        else if (results.length >= MAX_SAVES) results.push({ ...entry, failed: `not attempted: at most ${MAX_SAVES} per call; save it with index` });
+        else if (results.length >= MAX_SAVES) results.push({ ...entry, failed: `not attempted: at most ${MAX_SAVES} are tried per call; save it with index` });
         else {
           try {
             results.push(await saveAttachment(client, folders, uid, a, config.maxAttachmentBytes));
