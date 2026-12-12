@@ -25,7 +25,7 @@ import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer';
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.0.1';
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
@@ -178,9 +178,18 @@ function oneLine(value) {
   return String(value).replace(/[\r\n]+/g, ' ');
 }
 
+/**
+ * A text argument, or undefined when absent. Anything but a string is refused: nodemailer treats an object such as
+ * { path: "..." } or { href: "..." } as "read this file or URL", so a non-string must never reach a message.
+ */
 function optionalString(args, key) {
-  return Object.prototype.hasOwnProperty.call(args, key) && args[key] !== null ? args[key] : undefined;
+  if (!Object.prototype.hasOwnProperty.call(args, key) || args[key] === null || args[key] === undefined) return undefined;
+  if (typeof args[key] !== 'string') throw new InputError(`${key} must be a string`);
+  return args[key];
 }
+
+/** nodemailer never reads a local file or fetches a URL for any message this server builds or sends. */
+const NO_CONTENT_ACCESS = { disableFileAccess: true, disableUrlAccess: true };
 
 // ---------------------------------------------------------------------------
 // IMAP helpers
@@ -457,8 +466,8 @@ async function assertExists(client, uid, folder) {
 // Composing
 // ---------------------------------------------------------------------------
 
-async function buildRaw(mail, { keepBcc }) {
-  const node = new MailComposer(mail).compile();
+export async function buildRaw(mail, { keepBcc }) {
+  const node = new MailComposer({ ...mail, ...NO_CONTENT_ACCESS }).compile();
   node.keepBcc = keepBcc;
   return node.build();
 }
@@ -1002,10 +1011,11 @@ export const handlers = {
       secure: config.smtp.secure,
       auth: { user: config.smtp.user, pass: config.smtp.pass },
       tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
+      ...NO_CONTENT_ACCESS,
     });
     let info;
     try {
-      info = await transporter.sendMail(mail);
+      info = await transporter.sendMail({ ...mail, ...NO_CONTENT_ACCESS });
     } finally {
       transporter.close();
     }

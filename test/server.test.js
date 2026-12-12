@@ -10,7 +10,11 @@ import { simpleParser } from 'mailparser';
 import { SMTPServer } from 'smtp-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createServer, loadConfig } from '../server.js';
+import { createServer, loadConfig, buildRaw, VERSION } from '../server.js';
+import { readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const require = createRequire(import.meta.url);
 const hoodiecrow = require('hoodiecrow-imap');
@@ -366,6 +370,40 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.ok(d.flags.includes('\\Draft'));
     });
 
+    it('refuses a non-text body or html, so no local file or URL can be read into a message', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'imap-mcp-secret-'));
+      const secretFile = join(dir, 'secret.txt');
+      const secret = `SECRET-${Math.random().toString(36).slice(2)}`;
+      writeFileSync(secretFile, secret);
+      const smtp = await startSmtp();
+      const client = await connectMcp(
+        envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' })
+      );
+      try {
+        const fileArg = { path: secretFile };
+        const draft = await call(client, 'create_draft', { to: 'x@example.com', subject: 'leak', body: fileArg });
+        assert.match(draft.error, /body must be a string/);
+        const viaHtml = await call(client, 'create_draft', { to: 'x@example.com', subject: 'leak', html: { href: 'http://127.0.0.1:9/' } });
+        assert.match(viaHtml.error, /html must be a string/);
+        const sent = await call(client, 'send_email', { to: 'x@example.com', subject: 'leak', body: fileArg });
+        assert.match(sent.error, /body must be a string/);
+        assert.equal(smtp.received.length, 0, 'nothing reached the SMTP server');
+        await call(client, 'create_draft', { to: 'x@example.com', subject: 'to update', body: 'plain' });
+        const uid = (await call(client, 'list_drafts')).messages.find((m) => m.subject === 'to update').uid;
+        const updated = await call(client, 'update_draft', { uid, html: fileArg });
+        assert.match(updated.error, /html must be a string/);
+        const subjectObj = await call(client, 'create_draft', { to: 'x@example.com', subject: fileArg, body: 'b' });
+        assert.match(subjectObj.error, /subject must be a string/);
+        const drafts = await inspect(port, L.drafts);
+        assert.ok(!drafts.some((m) => m.raw.includes(secret)), 'the secret never reached Drafts');
+        assert.ok(drafts.some((m) => m.parsed.subject === 'to update'), 'the refused update left the draft as it was');
+      } finally {
+        await client.close();
+        await new Promise((resolve) => smtp.server.close(resolve));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('create_draft as a reply threads correctly', async () => {
       const res = await call(mcp, 'create_draft', { reply_to_uid: 3, body: 'Thanks!' });
       assert.equal(res.subject, 'Re: Message 3');
@@ -505,6 +543,33 @@ for (const layout of Object.keys(LAYOUTS)) {
     });
   });
 }
+
+describe('version', () => {
+  it('VERSION matches package.json', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.equal(VERSION, pkg.version);
+  });
+});
+
+describe('nodemailer content access', () => {
+  it('buildRaw never reads a local file or fetches a URL, even when handed one', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imap-mcp-secret-'));
+    const secretFile = join(dir, 'secret.txt');
+    writeFileSync(secretFile, 'SECRET');
+    try {
+      const base = { from: 'me@example.com', to: 'x@example.com', subject: 's' };
+      await assert.rejects(buildRaw({ ...base, text: { path: secretFile } }, { keepBcc: false }), /File access rejected/);
+      await assert.rejects(buildRaw({ ...base, html: { path: secretFile } }, { keepBcc: false }), /File access rejected/);
+      await assert.rejects(
+        buildRaw({ ...base, attachments: [{ path: secretFile }] }, { keepBcc: false }),
+        /File access rejected/
+      );
+      await assert.rejects(buildRaw({ ...base, text: { href: 'http://127.0.0.1:9/' } }, { keepBcc: false }), /Url access rejected/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('missing Drafts folder', () => {
   it('reports it instead of guessing a folder that does not exist', async () => {
