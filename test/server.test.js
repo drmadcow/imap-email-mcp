@@ -10,9 +10,8 @@ import { simpleParser } from 'mailparser';
 import { SMTPServer } from 'smtp-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createServer, loadConfig, buildRaw, VERSION } from '../server.js';
-import { readFileSync } from 'node:fs';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { createServer, loadConfig, buildRaw, sendMessage, VERSION } from '../server.js';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -352,6 +351,20 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(res.messages.map((m) => m.uid), [12]);
     });
 
+    it('search_emails refuses a criterion that is not text instead of listing everything', async () => {
+      for (const [key, value, kind] of [
+        ['subject', { path: '/etc/passwd' }, 'an object'],
+        ['from', 12, 'a number'],
+        ['to', ['a'], 'an array'],
+        ['body', false, 'a boolean'],
+      ]) {
+        const res = await call(mcp, 'search_emails', { [key]: value });
+        assert.match(res.error ?? '', new RegExp(`${key} must be text, not ${kind}`), `search_emails refuses ${key}`);
+      }
+      const blank = await call(mcp, 'search_emails', { subject: '  ', from: 'sender12' });
+      assert.deepEqual(blank.messages.map((m) => m.uid), [12], 'a blank criterion is still ignored');
+    });
+
     it('create_draft saves to the real Drafts folder and blocks header injection', async () => {
       const res = await call(mcp, 'create_draft', {
         to: 'friend@example.com',
@@ -382,21 +395,41 @@ for (const layout of Object.keys(LAYOUTS)) {
       try {
         const fileArg = { path: secretFile };
         const draft = await call(client, 'create_draft', { to: 'x@example.com', subject: 'leak', body: fileArg });
-        assert.match(draft.error, /body must be a string/);
+        assert.match(draft.error, /body must be text, not an object/);
         const viaHtml = await call(client, 'create_draft', { to: 'x@example.com', subject: 'leak', html: { href: 'http://127.0.0.1:9/' } });
-        assert.match(viaHtml.error, /html must be a string/);
+        assert.match(viaHtml.error, /html must be text, not an object/);
         const sent = await call(client, 'send_email', { to: 'x@example.com', subject: 'leak', body: fileArg });
-        assert.match(sent.error, /body must be a string/);
+        assert.match(sent.error, /body must be text, not an object/);
+        const sentHtml = await call(client, 'send_email', { to: 'x@example.com', subject: 'leak', html: fileArg });
+        assert.match(sentHtml.error, /html must be text, not an object/);
+        const sentCc = await call(client, 'send_email', { to: 'x@example.com', cc: ['y@example.com'], subject: 'leak', body: 'b' });
+        assert.match(sentCc.error, /cc must be text, not an array/);
+        const sentReply = await call(client, 'send_email', { reply_to_uid: 3, body: fileArg });
+        assert.match(sentReply.error, /body must be text, not an object/);
         assert.equal(smtp.received.length, 0, 'nothing reached the SMTP server');
+        for (const [key, value, kind] of [
+          ['to', { address: 'x@example.com' }, 'an object'],
+          ['cc', 7, 'a number'],
+          ['bcc', true, 'a boolean'],
+          ['subject', fileArg, 'an object'],
+          ['body', 42, 'a number'],
+        ]) {
+          const res = await call(client, 'create_draft', { to: 'x@example.com', subject: 's', body: 'b', [key]: value });
+          assert.match(res.error ?? '', new RegExp(`${key} must be text, not ${kind}`), `create_draft refuses ${key}`);
+        }
+        const reply = await call(client, 'create_draft', { reply_to_uid: 3, html: fileArg });
+        assert.match(reply.error, /html must be text, not an object/);
         await call(client, 'create_draft', { to: 'x@example.com', subject: 'to update', body: 'plain' });
         const uid = (await call(client, 'list_drafts')).messages.find((m) => m.subject === 'to update').uid;
-        const updated = await call(client, 'update_draft', { uid, html: fileArg });
-        assert.match(updated.error, /html must be a string/);
-        const subjectObj = await call(client, 'create_draft', { to: 'x@example.com', subject: fileArg, body: 'b' });
-        assert.match(subjectObj.error, /subject must be a string/);
+        for (const key of ['html', 'body', 'subject', 'to', 'cc', 'bcc']) {
+          const updated = await call(client, 'update_draft', { uid, [key]: fileArg });
+          assert.match(updated.error ?? '', new RegExp(`${key} must be text, not an object`), `update_draft refuses ${key}`);
+        }
         const drafts = await inspect(port, L.drafts);
         assert.ok(!drafts.some((m) => m.raw.includes(secret)), 'the secret never reached Drafts');
-        assert.ok(drafts.some((m) => m.parsed.subject === 'to update'), 'the refused update left the draft as it was');
+        const kept = drafts.filter((m) => m.parsed.subject === 'to update');
+        assert.equal(kept.length, 1, 'the refused updates left one draft');
+        assert.equal(kept[0].parsed.text.trim(), 'plain', 'the refused updates left the draft as it was');
       } finally {
         await client.close();
         await new Promise((resolve) => smtp.server.close(resolve));
@@ -565,7 +598,35 @@ describe('nodemailer content access', () => {
         /File access rejected/
       );
       await assert.rejects(buildRaw({ ...base, text: { href: 'http://127.0.0.1:9/' } }, { keepBcc: false }), /Url access rejected/);
+      for (const field of ['alternatives', 'attachments']) {
+        await assert.rejects(buildRaw({ ...base, text: 't', [field]: [{ href: 'http://127.0.0.1:9/' }] }, { keepBcc: false }), /Url access rejected/i, field);
+      }
+      for (const field of ['alternatives', 'icalEvent', 'amp', 'watchHtml', 'raw']) {
+        const value = field === 'alternatives' ? [{ path: secretFile }] : { path: secretFile };
+        await assert.rejects(buildRaw({ ...base, text: 't', [field]: value }, { keepBcc: false }), /File access rejected/i, field);
+      }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sendMessage never reads a local file or fetches a URL, even when handed one', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imap-mcp-secret-'));
+    const secretFile = join(dir, 'secret.txt');
+    writeFileSync(secretFile, 'SECRET');
+    const smtp = await startSmtp();
+    try {
+      const config = loadConfig(envFor(1, { SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' }));
+      const base = { from: 'me@example.com', to: 'x@example.com', subject: 's' };
+      await assert.rejects(sendMessage(config, { ...base, text: { path: secretFile } }), /File access rejected/i);
+      await assert.rejects(sendMessage(config, { ...base, text: 't', html: { href: 'http://127.0.0.1:9/' } }), /Url access rejected/i);
+      await assert.rejects(sendMessage(config, { ...base, text: 't', attachments: [{ path: secretFile }] }), /File access rejected/i);
+      await assert.rejects(sendMessage(config, { ...base, raw: { path: secretFile } }), /File access rejected/i);
+      assert.equal(smtp.received.length, 0, 'nothing reached the SMTP server');
+      await sendMessage(config, { ...base, text: 'plain' });
+      assert.equal(smtp.received.length, 1, 'a text message is sent');
+    } finally {
+      await new Promise((resolve) => smtp.server.close(resolve));
       rmSync(dir, { recursive: true, force: true });
     }
   });
