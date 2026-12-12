@@ -262,20 +262,33 @@ async function call(client, name, args = {}) {
   }
 }
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/** `s` cut after 80 grapheme clusters (an emoji or an accented letter is never split), "..." marking a cut. */
+function cut80(s) {
+  let n = 0;
+  // The segments are found as the loop asks for them, so a long string is never split whole.
+  for (const { index } of GRAPHEMES.segment(s)) {
+    if (n++ === 80) return `${s.slice(0, index)}...`;
+  }
+  return s;
+}
+
 /**
- * An argument as a failure message shows it: a string JSON-quoted and cut at 80 code points (before escaping);
- * a number, bigint, boolean or undefined as itself; null, arrays, objects, functions and symbols only by kind, since
- * those can carry a user toString that would throw while the message is built.
+ * An argument as a failure message shows it: a string JSON-quoted and a number or bigint as written (`-0` as -0, a
+ * bigint with its n), each cut at 80 grapheme clusters before escaping; a boolean or undefined as itself. null,
+ * arrays, objects, functions and symbols are shown only by kind: an object or function could carry a user toString
+ * that throws while the message is built, and a symbol can't be put in a template string. String(v) is reached only
+ * for undefined, number, bigint and boolean.
  */
 function showArg(v) {
-  if (typeof v === 'string') {
-    const chars = [...v];
-    return JSON.stringify(chars.length > 80 ? `${chars.slice(0, 80).join('')}...` : v);
-  }
+  if (typeof v === 'string') return JSON.stringify(cut80(v));
   if (v === null) return '<null>';
   if (Array.isArray(v)) return '<array>';
   if (typeof v === 'object' || typeof v === 'function' || typeof v === 'symbol') return `<${typeof v}>`;
-  return typeof v === 'bigint' ? `${v}n` : String(v);
+  if (typeof v === 'bigint') return `${cut80(String(v))}n`;
+  if (typeof v === 'number') return cut80(Object.is(v, -0) ? '-0' : String(v));
+  return String(v);
 }
 
 /**
@@ -412,6 +425,17 @@ for (const layout of Object.keys(LAYOUTS)) {
       const res = await call(mcp, 'list_emails', { unseen_only: true, since_date: '2026-01-21' });
       const subjects = res.messages.map((m) => m.subject).filter((s) => s.startsWith('Message'));
       assert.deepEqual(subjects, ['Message 29', 'Message 27', 'Message 25', 'Message 23', 'Message 21']);
+    });
+
+    it('unseen_only must be true or false: the text "false" is refused, not read as true', async () => {
+      for (const tool of ['list_emails', 'search_emails']) {
+        const res = await call(mcp, tool, { unseen_only: 'false' });
+        assert.equal(res.error, 'Error: unseen_only must be true or false', tool);
+        const all = await call(mcp, tool, { unseen_only: false, limit: 100 });
+        assert.ok(all.messages.some((m) => m.seen === true), `${tool}: unseen_only: false lists read mail too`);
+        const unread = await call(mcp, tool, { unseen_only: true, limit: 100 });
+        assert.ok(unread.messages.length && unread.messages.every((m) => m.seen === false), `${tool}: unseen_only: true lists only unread mail`);
+      }
     });
 
     it('list_emails takes before_date too', async () => {
@@ -1877,6 +1901,25 @@ describe('send_draft after the send', () => {
       assert.match(res.draft, /^not removed: the UIDVALIDITY of ".*" changed.*do not retry/);
       assert.ok(left && !left.flags.includes('\\Deleted'), 'nothing flagged under the new UIDVALIDITY');
     }, { mutate });
+  });
+});
+
+describe('test helpers', () => {
+  it('showArg cuts strings, numbers and bigints at 80 grapheme clusters and shows -0', () => {
+    assert.equal(showArg('a'.repeat(80)), JSON.stringify('a'.repeat(80)));
+    assert.equal(showArg('a'.repeat(81)), JSON.stringify(`${'a'.repeat(80)}...`));
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'; // one grapheme cluster, five code points
+    assert.equal(showArg(family.repeat(81)), JSON.stringify(`${family.repeat(80)}...`), 'a ZWJ emoji is never split');
+    assert.equal(showArg('e\u0301'.repeat(81)), JSON.stringify(`${'e\u0301'.repeat(80)}...`), 'nor a combining accent');
+    assert.equal(showArg(10n ** 100n), `${'1'}${'0'.repeat(79)}...n`);
+    assert.equal(showArg(12n), '12n');
+    assert.equal(showArg(-0), '-0');
+    assert.equal(showArg(1e21), '1e+21');
+    assert.equal(showArg(undefined), 'undefined');
+    assert.equal(showArg(null), '<null>');
+    assert.equal(showArg(Symbol('s')), '<symbol>');
+    assert.equal(showArg({ toString() { throw new Error('no'); } }), '<object>');
+    assert.equal(showArg('x'.repeat(1e6)).length, 85, 'a long string is cut, not spread whole');
   });
 });
 
@@ -3667,7 +3710,7 @@ describe('attachments: what is never attached (B10)', () => {
     const before = await drafts();
     for (const args of [{ body: { path: secret } }, { html: { path: secret } }, { body: { href: 'http://127.0.0.1:9/' } }]) {
       const res = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 path', ...args });
-      assert.match(res.error ?? JSON.stringify(res), /^Error: (body|html) must be text, not an object$/);
+      assert.match(res.error ?? JSON.stringify(res), /^Error: (body|html) must be text, not an object: give it as plain text \(a string\)$/);
       assert.match((await call(mcp, 'send_email', { to: 'r@example.com', subject: 'b10 path', ...args })).error, /must be text/);
       assert.match((await call(mcp, 'update_draft', { uid: 1, ...args })).error, /must be text/);
     }

@@ -25,6 +25,8 @@ confirmed or approved. Nothing is merged without the owner's say-so.
 | **B10** | Attachments on drafts and sends, from the outbox folder only | M | aylacullen, JeremyYowell | [B10](specs/B10-attachments-outbox.md) | PR #11 |
 | **B11** | Provider compatibility: IMAP ID (163.com), Proton Mail Bridge | S | woshihoujinxin, aylacullen | [B11](specs/B11-provider-compat.md) | PR #13 |
 
+Status: each item's build stage sets its own cell to `PR #<n>` when it opens the PR (the stage brief); no stage changes another item's row.
+
 ## Suggested order
 
 As listed. B1 first so every later PR has a CI result. B2 completes the draft → review → send loop that the safety

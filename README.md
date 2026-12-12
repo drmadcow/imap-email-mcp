@@ -372,7 +372,7 @@ Once configured, use natural language:
 ## What changed in 2.0.1
 
 - **Security:** `body`, `html`, `subject`, `to`, `cc` and `bcc` must be text. Before, an object such as `{ "path": "..." }` passed as `body` made nodemailer read that local file into the draft or the sent email, so a prompt injection could leak any file the server can read. nodemailer's file and URL access is now also turned off for every message the server builds or sends.
-- `search_emails` refuses a `subject`, `from`, `to` or `body` that isn't text, instead of ignoring it and listing every message.
+- `search_emails` refuses a `subject`, `from`, `to` or `body` given as anything but text (an object, array, number or boolean), instead of ignoring it and listing every message; a null or blank one is still ignored. (In 2.0.1 `unseen_only` and `limit` were still read loosely; since 2.1.0 `unseen_only` must be `true` or `false`.)
 
 ## What changed in 2.0
 

@@ -336,6 +336,10 @@ function oneLine(value) {
   return String(value).replace(/[\r\n]+/g, ' ');
 }
 
+/**
+ * A presence probe, despite the name: the argument as given (any type), or undefined when absent or null. Callers
+ * check the type themselves (textArg, optionalBool, searchText, the attachments list).
+ */
 function optionalString(args, key) {
   return Object.prototype.hasOwnProperty.call(args, key) && args[key] !== null ? args[key] : undefined;
 }
@@ -348,7 +352,7 @@ function textArg(args, key) {
   const v = optionalString(args, key);
   if (v === undefined || typeof v === 'string') return v;
   const kind = Array.isArray(v) ? 'an array' : typeof v === 'object' ? 'an object' : `a ${typeof v}`;
-  throw new InputError(`${key} must be text, not ${kind}`);
+  throw new InputError(`${key} must be text, not ${kind}: give it as plain text (a string)`);
 }
 
 /** An optional boolean argument: true, false, or undefined when not given; anything else is an error. */
@@ -2706,7 +2710,7 @@ export const handlers = {
     const folder = parseFolder(args.folder, 'INBOX');
     const limit = parseLimit(args.limit);
     const query = {};
-    if (args.unseen_only) query.seen = false;
+    if (optionalBool(args, 'unseen_only') === true) query.seen = false;
     const since = parseDate(args.since_date, 'since_date');
     const before = parseDate(args.before_date, 'before_date');
     if (since) query.since = since;
@@ -2742,7 +2746,7 @@ export const handlers = {
     const before = parseDate(args.before_date, 'before_date');
     if (since) query.since = since;
     if (before) query.before = before;
-    if (args.unseen_only) query.seen = false;
+    if (optionalBool(args, 'unseen_only') === true) query.seen = false;
     const flagged = optionalBool(args, 'flagged');
     if (flagged !== undefined) query.flagged = flagged;
     if (!Object.keys(query).length) query.all = true;
