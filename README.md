@@ -343,6 +343,9 @@ Once configured, use natural language:
 - **"IMAP_PASSWORD and IMAP_PASSWORD_CREDENTIAL are both set"** (or the SMTP pair): remove one of the two.
 - **"IMAP_PASSWORD_CREDENTIAL must not start with "-" or contain a NUL character"** (or the SMTP one): rename the credential (a leading `-` would read as an option to `security` or `secret-tool`).
 
+**"The connection was lost while moving UID … (its state is unknown: …)"** (`move_email` with `uids`)
+- The connection dropped while that email was being moved: it may be in the source folder, the target, or both. Check both folders before moving it again. The UIDs after it are in `not_attempted`, untouched; moving them again is safe.
+
 **"unknown whether it was sent"** (`send_email`, `send_draft`)
 - The SMTP connection failed (a timeout, or a dropped connection) after the message data was handed over and before the server answered, so the server may have the message. Check Sent (if your provider files sent mail itself) or ask a recipient before sending again; a retry may send it twice. `send_draft` leaves the draft in Drafts. A refusal (the server's reply, or a failure before the data) is a plain error: nothing was sent.
 

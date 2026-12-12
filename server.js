@@ -2569,9 +2569,9 @@ export function toolDefinitions(config) {
         'the moved ones, not_found those not in the source folder (skipped), and source_message and new_uids are ' +
         'keyed by UID. partial: true there means the UIDs in partial_uids were copied but are still in the source ' +
         'folder: do not retry those; tell the user. failed gives a reason per UID: "nothing changed" where the server ' +
-        'refused it, or "its state is unknown" where the connection was lost during it (it may have been copied or ' +
-        'moved: check both folders before retrying that one). not_attempted lists the UIDs left untouched because ' +
-        'the connection was lost.',
+        'refused it, or "its state is unknown" where the connection was lost during it ("The connection was lost ' +
+        'while moving UID <uid> to "<folder>" (its state is unknown: check both folders before retrying)": it may ' +
+        'have been copied or moved). not_attempted lists the UIDs left untouched because the connection was lost.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2591,7 +2591,7 @@ export function toolDefinitions(config) {
         ` With uids (up to ${MAX_BULK}) the result lists updated, not_found (not in the folder, skipped) and, when ` +
         'any, not_updated (the server refused a change for those, or the connection was lost during it; the other ' +
         'change may have been made; marking them again is safe) and not_attempted (the connection was lost before ' +
-        'those; marking them again is safe). flags_added and flags_removed are the changes asked for, made on the ' +
+        'those, or another error stopped the run there; marking them again is safe). flags_added and flags_removed are the changes asked for, made on the ' +
         'updated UIDs.',
       inputSchema: {
         type: 'object',
@@ -3020,8 +3020,8 @@ export const handlers = {
         let notAttempted = [];
         // One message at a time, each a single validated UID: a refusal is known per message. Both changes are
         // tried even when the first is refused, so the other isn't silently skipped. A lost connection (or any
-        // other error) stops the run with what was done so far: the UID in flight is not_updated, the rest
-        // not_attempted.
+        // other error: imapflow reports a refused STORE as false, so a throw on a live connection isn't expected)
+        // stops the run with what was done so far: the UID in flight is not_updated, the rest not_attempted.
         for (const [i, one] of present.entries()) {
           if (!client.usable) {
             notAttempted = present.slice(i);

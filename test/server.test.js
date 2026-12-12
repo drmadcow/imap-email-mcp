@@ -1715,7 +1715,7 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(tool('move_email').inputSchema.required, ['target_folder']);
       assert.match(tool('move_email').description, /partial: true there means the UIDs in partial_uids were copied but are still in the source folder: do not retry those/);
       assert.match(tool('move_email').description, /not_attempted lists the UIDs left untouched because the connection was lost/);
-      assert.match(tool('move_email').description, /"its state is unknown" where the connection was lost during it \(it may have been copied or moved: check both folders before retrying that one\)/);
+      assert.match(tool('move_email').description, /"its state is unknown" where the connection was lost during it \("The connection was lost while moving UID <uid> to "<folder>" \(its state is unknown: check both folders before retrying\)": it may have been copied or moved\)/);
       assert.doesNotMatch(tool('move_email').description, /failed gives the reason for each UID the server refused \(nothing changed/);
       assert.match(tool('mark_email').description, /not_updated \(the server refused a change for those, or the connection was lost during it; the other change may have been made; marking them again is safe\) and not_attempted/);
       assert.match(tool('mark_email').description, /flags_added and flags_removed are the changes asked for, made on the updated UIDs/);
@@ -2820,17 +2820,26 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
     }
   };
   const forUid = (uid, also = /./) => (data) => new RegExp(`^\\S+ UID \\S+ ${uid} `).test(data) && also.test(data);
-  /** A plugin that drops the connection, without answering, when `command` arrives and `when(data)` holds. */
-  const dropOn = (command, when) => (server) => {
+  /**
+   * A plugin that drops the connection, without answering, when `command` arrives and `when(data)` holds; `dropped`
+   * gets the text of each command it dropped on.
+   */
+  const dropOn = (command, when, dropped = []) => (server) => {
     const original = server.getCommandHandler(command);
+    assert.equal(typeof original, 'function', `the mock server has a ${command} handler to wrap`);
     server.setCommandHandler(command, (connection, parsed, data, callback) => {
       if (when(String(data))) {
+        dropped.push(String(data));
         connection.socket.destroy();
         return callback();
       }
       return original(connection, parsed, data, callback);
     });
   };
+
+  /** move_email's reason for a UID whose move the lost connection cut short. */
+  const lostWhileMoving = (uid, folder) =>
+    `The connection was lost while moving UID ${uid} to "${folder}" (its state is unknown: check both folders before retrying)`;
 
   it('a refused \\Deleted flag makes only that UID partial, with "do not retry"', async () => {
     await withServer('plain', [refuse('UID STORE', forUid(15, /\\Deleted/i))], async (mcp, port) => {
@@ -2859,25 +2868,12 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
   });
 
   it('a connection lost mid-run stops it: that UID is of unknown state, the rest not_attempted', async () => {
-    const dropOnMove = (server) => {
-      const original = server.getCommandHandler('UID MOVE');
-      server.setCommandHandler('UID MOVE', (connection, parsed, data, callback) => {
-        if (forUid(15)(String(data))) {
-          connection.socket.destroy();
-          return callback();
-        }
-        return original(connection, parsed, data, callback);
-      });
-    };
-    await withServer('gmail', [dropOnMove], async (mcp, port) => {
+    await withServer('gmail', [dropOn('UID MOVE', forUid(15))], async (mcp, port) => {
       const res = await call(mcp, 'move_email', { uids: [13, 15, 17, 19], target_folder: 'Archive' });
       assert.ok(!res.error, res.error);
       assert.deepEqual([res.moved, res.not_attempted], [[13], [17, 19]]);
       assert.deepEqual(Object.keys(res.failed), ['15']);
-      assert.equal(
-        res.failed[15],
-        'The connection was lost while moving UID 15 to "Archive" (its state is unknown: check both folders before retrying)'
-      );
+      assert.equal(res.failed[15], lostWhileMoving(15, 'Archive'));
       const inbox = await inspect(port, 'INBOX');
       for (const uid of [15, 17, 19]) assert.ok(inbox.some((m) => m.uid === uid && !m.flags.includes('\\Deleted')), `UID ${uid} untouched`);
       assert.deepEqual((await inspect(port, 'Archive')).map((m) => m.parsed.subject), ['Message 13']);
@@ -2889,7 +2885,7 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
     await withServer('plain', [dropOn('UID STORE', forUid(13, /\\Deleted/i))], async (mcp, port) => {
       const res = await call(mcp, 'move_email', { uids: [13, 15, 17], target_folder: LAYOUTS.plain.archive });
       assert.ok(!res.error, res.error);
-      assert.deepEqual([res.moved, res.partial_uids, res.not_attempted, res.failed], [[], [13], [15, 17], undefined]);
+      assert.deepEqual([res.moved, res.partial, res.partial_uids, res.not_attempted, res.failed], [[], true, [13], [15, 17], undefined]);
       assert.match(res.source_message[13], /\(do not retry\)$/);
       assert.deepEqual((await inspect(port, LAYOUTS.plain.archive)).map((m) => m.parsed.subject), ['Message 13']);
     });
@@ -2901,10 +2897,7 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
       assert.ok(!res.error, res.error);
       assert.deepEqual([res.moved, res.not_attempted], [[13], [17]]);
       assert.deepEqual(Object.keys(res.failed), ['15']);
-      assert.equal(
-        res.failed[15],
-        'The connection was lost while moving UID 15 to "INBOX.Archive" (its state is unknown: check both folders before retrying)'
-      );
+      assert.equal(res.failed[15], lostWhileMoving(15, 'INBOX.Archive'));
       const inbox = await inspect(port, 'INBOX');
       for (const uid of [15, 17]) assert.ok(!inbox.find((m) => m.uid === uid).flags.includes('\\Deleted'), `UID ${uid} untouched`);
     });
@@ -2922,9 +2915,12 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
 
   it('a connection lost on the first of two changes stops the mark: the second one throws, the outcomes are kept', async () => {
     // The add on 5 gets no answer; the removal then meets a closed connection and throws, inside the same UID
-    await withServer('gmail', [dropOn('UID STORE', forUid(5, /\+FLAGS/i))], async (mcp, port) => {
+    const dropped = [];
+    await withServer('gmail', [dropOn('UID STORE', forUid(5, /\+FLAGS/i), dropped)], async (mcp, port) => {
       const res = await call(mcp, 'mark_email', { uids: [3, 5, 7], seen: true, flagged: false });
       assert.ok(!res.error, res.error);
+      assert.equal(dropped.length, 1);
+      assert.match(dropped[0], /^\S+ UID STORE 5 \+FLAGS/i, 'the drop was on the add, the first of the two changes');
       assert.deepEqual([res.updated, res.not_updated, res.not_attempted], [[3], [5], [7]]);
       assert.ok((await inspect(port, 'INBOX')).find((m) => m.uid === 3).flags.includes('\\Seen'), 'UID 3 was marked');
     });
