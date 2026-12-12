@@ -11,7 +11,7 @@ overwriting anything and whatever the sender named the file (D3). This item crea
 - At startup: the directory must exist (it's not created, so a typo doesn't silently make a new tree);
   `outbox/` and `received/` are created inside it if missing. `ATTACHMENT_DIR`, `outbox` and `received` must be real
   directories, not symlinks or junctions (`lstat`); otherwise a startup problem. Their real paths are resolved once.
-- `MAX_ATTACHMENT_BYTES` (default 25 MB) caps one attachment.
+- `MAX_ATTACHMENT_BYTES` (default 25 MiB) caps one attachment.
 
 ## Tools
 

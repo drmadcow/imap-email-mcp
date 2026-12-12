@@ -166,11 +166,12 @@ async function startImap(layout, extraPlugins = []) {
 }
 
 /**
- * A capturing SMTP server. rejectData refuses every message at DATA; onMessage runs before a message is accepted.
+ * A capturing SMTP server. rejectData refuses every message at DATA; rejectRcpt lists addresses refused at RCPT TO
+ * (550); onMessage runs before a message is accepted.
  * starttls offers STARTTLS and secure starts in TLS (both with smtp-server's built-in certificate); auths records each
  * AUTH and whether the connection was encrypted then.
  */
-async function startSmtp({ rejectData = false, onMessage, starttls = false, secure = false } = {}) {
+async function startSmtp({ rejectData = false, rejectRcpt = [], onMessage, starttls = false, secure = false } = {}) {
   const received = [];
   const auths = [];
   const server = new SMTPServer({
@@ -182,6 +183,10 @@ async function startSmtp({ rejectData = false, onMessage, starttls = false, secu
     onAuth(auth, session, cb) {
       auths.push({ user: auth.username, secure: session.secure });
       cb(null, { user: auth.username });
+    },
+    onRcptTo(address, session, cb) {
+      if (rejectRcpt.includes(address.address)) return cb(Object.assign(new Error('No such user'), { responseCode: 550 }));
+      cb();
     },
     onData(stream, session, cb) {
       const chunks = [];
@@ -1883,6 +1888,20 @@ describe('send_draft after the send', () => {
     });
   });
 
+  it('a draft only flagged \\Deleted is not partial on its own, but is when the Sent copy failed too', async () => {
+    const flagged = 'flagged \\Deleted, not removed (your mail client will purge it)';
+    await run([refuse('UID EXPUNGE')], (res, left) => {
+      assert.equal(res.partial, undefined, 'sent, and the draft flagged: nothing to report');
+      assert.equal(res.draft, flagged);
+      assert.ok(left?.flags.includes('\\Deleted'));
+    });
+    await run([refuse('UID EXPUNGE'), refuse('APPEND', (data) => /Sent Mail/.test(data))], (res) => {
+      assert.equal(res.partial, true, 'the failed Sent copy makes it partial, flagged draft or not');
+      assert.match(res.sent_copy, /^failed: /);
+      assert.equal(res.draft, flagged);
+    });
+  });
+
   it('reports a draft the server would not flag as partial, "do not retry"', async () => {
     await run([refuse('UID STORE', (data) => /\\Deleted/i.test(data))], (res, left) => {
       assert.equal(res.partial, true);
@@ -2032,6 +2051,25 @@ describe('SMTP failure after the message was handed over (D13)', () => {
         assert.equal(smtp.state.messages, 0, `${fail}: no message reached the server`);
         assert.ok(!smtp.state.commands.includes('DATA') || fail === 'drop-before-data', fail);
       });
+    }
+  });
+
+  it('send_email and send_draft list the recipients the SMTP server accepted and rejected', async () => {
+    const smtp = await startSmtp({ rejectRcpt: ['nobody@example.com'] });
+    const mcp = await connectMcp(envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' }));
+    try {
+      const sent = await call(mcp, 'send_email', { to: 'a@example.com', cc: 'nobody@example.com', subject: 'd13 some', body: 'x' });
+      assert.equal(sent.sent, true, sent.error);
+      assert.deepEqual([sent.accepted, sent.rejected], [['a@example.com'], ['nobody@example.com']]);
+      await call(mcp, 'create_draft', { to: 'nobody@example.com', bcc: 'b@example.com', subject: 'd13 some draft', body: 'x' });
+      const [draft] = await draftLeft('d13 some draft');
+      const res = await call(mcp, 'send_draft', { uid: draft.uid });
+      assert.equal(res.sent, true, res.error);
+      assert.deepEqual([res.accepted, res.rejected], [['b@example.com'], ['nobody@example.com']]);
+      assert.equal(smtp.received.length, 2);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => smtp.server.close(resolve));
     }
   });
 

@@ -25,7 +25,7 @@ The content is read **from that handle**, so a file swapped after the checks is 
 
 ## Limits
 
-At most 10 attachments, `MAX_ATTACHMENT_BYTES` each, and `MAX_SEND_BYTES` (25 MB, B2) for the whole message. Duplicate
+At most 10 attachments, `MAX_ATTACHMENT_BYTES` each, and `MAX_SEND_BYTES` (25 MiB, B2) for the whole message. Duplicate
 names in one call → error.
 
 ## Behaviour

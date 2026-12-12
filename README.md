@@ -215,8 +215,8 @@ Bridge's certificate is self-signed. Trusting it with `NODE_EXTRA_CA_CERTS` (set
 | `delete_email` | Move one email to Trash (`permanent: true` only with `ALLOW_PERMANENT_DELETE`) |
 | `list_attachments` | The files in the attachment folder's `outbox/` and `received/`: name, size, modified, newest first, at most 500 each (`*_total` and `*_truncated` when there are more) (only with `ATTACHMENT_DIR`) |
 | `download_attachment` | Save one attachment (`index` from `get_email`) or every attachment except embedded images into `received/`, under a safe name made from its filename; never overwrites; does not mark the email read (only with `ATTACHMENT_DIR`) |
-| `send_email` | Send now, optionally as a threaded reply with `reply_all` and `quote_original` as in `create_draft`; signed like `create_draft`, and so is its Sent copy; `attachments` as in `create_draft` (only with `ALLOW_SEND`) |
-| `send_draft` | Send a saved draft exactly as written, its attachments as saved (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts (only with `ALLOW_SEND`) |
+| `send_email` | Send now, optionally as a threaded reply with `reply_all` and `quote_original` as in `create_draft`; signed like `create_draft`, and so is its Sent copy; `attachments` as in `create_draft`; `accepted` and `rejected` list the recipient addresses the SMTP server took and refused (only with `ALLOW_SEND`) |
+| `send_draft` | Send a saved draft exactly as written, its attachments as saved (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts; `accepted` and `rejected` as for `send_email` (only with `ALLOW_SEND`) |
 
 Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
 
@@ -310,7 +310,7 @@ Once configured, use natural language:
 - The copy (or the new draft) was saved, and the original was flagged as deleted but not expunged; your mail client purges it later.
 - How it gets here: a move or delete copies the message when the server lacks MOVE or refused the MOVE, and `update_draft` always saves the new draft first. Only a server with UIDPLUS (IMAP4rev2 servers have it built in) can then expunge the one original. Without UIDPLUS the only expunge would purge every message marked deleted in the folder, which could remove mail another client marked, so the original is only flagged. With UIDPLUS, this message means the server refused to expunge that one message.
 - For `move_email` and `delete_email` the result still says `moved: true`/`deleted: true`, with this message in `source_message`; `update_draft` says it in `old_draft`.
-- For `send_draft` it is in `draft`, and the result is not `partial`: the message was sent and the draft only flagged (a send on a server without UIDPLUS); `send_draft` refuses a draft flagged deleted, so it can't go out twice.
+- For `send_draft` it is in `draft`, and the flagged draft alone doesn't make the result `partial` (a failed Sent copy still does): the message was sent and the draft only flagged (a send on a server without UIDPLUS); `send_draft` refuses a draft flagged deleted, so it can't go out twice.
 
 **"lacks UIDPLUS"** (`delete_email` with `permanent: true`)
 - Nothing was changed: without UIDPLUS the server can't expunge one message on its own, so the tool refused before changing anything. Move it to Trash instead. A refused expunge on a server that has UIDPLUS is under "flagged \Deleted but not removed" below.

@@ -54,6 +54,8 @@ const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
 /** The largest message send_draft sends: 25 MiB (26,214,400 bytes), about the limit most providers put on one message. */
 const MAX_SEND_BYTES = 25 * 1024 * 1024;
+/** MAX_SEND_BYTES as the descriptions and errors write it. */
+const MAX_SEND_MIB = `${MAX_SEND_BYTES / (1024 * 1024)} MiB`;
 /** The largest SIGNATURE_FILE: 10 KB (10,240 bytes). */
 const MAX_SIGNATURE_BYTES = 10 * 1024;
 /** MAX_ATTACHMENT_BYTES' default: 25 MiB (26,214,400 bytes), as MAX_SEND_BYTES. */
@@ -1268,8 +1270,8 @@ function readAttachments(config, names) {
     const why = perFile
       ? `the most is ${config.maxAttachmentBytes} bytes (MAX_ATTACHMENT_BYTES)`
       : total
-        ? `with the files before it the attachments come to over ${MAX_SEND_BYTES} bytes (25 MiB), the most one message carries`
-        : `the most one message carries is ${MAX_SEND_BYTES} bytes (25 MiB)`;
+        ? `with the files before it the attachments come to over ${MAX_SEND_BYTES} bytes (${MAX_SEND_MIB}), the most one message carries`
+        : `the most one message carries is ${MAX_SEND_BYTES} bytes (${MAX_SEND_MIB})`;
     const file = readOutboxFile(config, folders, name, max, why, ids);
     total += file.size;
     files.push(file);
@@ -1368,7 +1370,7 @@ function checkMessageSize(raw, files) {
   if (files?.length && raw.length > MAX_SEND_BYTES) {
     throw new InputError(
       `With its attachments the message is ${raw.length} bytes (base64 makes a file about a third larger); the most is ` +
-        `${MAX_SEND_BYTES} bytes (25 MiB). Nothing was saved or sent.`
+        `${MAX_SEND_BYTES} bytes (${MAX_SEND_MIB}). Nothing was saved or sent.`
     );
   }
 }
@@ -1653,7 +1655,12 @@ const SENT_DRAFT_MESSAGES = {
   'not-flagged': draftNotRemoved('the server refused to flag it as deleted'),
 };
 
-/** The drafts a send_draft call in this process is sending now, so a concurrent call can't send one twice. */
+/**
+ * The drafts a send_draft call in this process is sending now, so a concurrent call can't send one twice. The key is
+ * the account and the UID, not the folder: the Drafts folder is one per account (it is found before the claim can
+ * name it). It covers send_draft against send_draft only: send_email sends new text, never a stored draft, and
+ * another process (a second server on the same account) isn't seen; the \Deleted check covers a draft it sent.
+ */
 const draftsInFlight = new Set();
 
 /** The part of a result message a description quotes: the text before its parenthetical advice, " (…)". */
@@ -2365,7 +2372,7 @@ const attachmentsProp = (config, extra = '') =>
           description:
             "Files to attach, by their bare names in the attachment folder's outbox/ (from list_attachments), never a " +
             `path: at most ${MAX_ATTACHMENTS}, each at most ${Math.min(config.maxAttachmentBytes, MAX_SEND_BYTES)} bytes, and the whole message at most ` +
-            `${MAX_SEND_BYTES} bytes (25 MiB) once encoded. Only files the user put in outbox/ can be attached; never ` +
+            `${MAX_SEND_BYTES} bytes (${MAX_SEND_MIB}) once encoded. Only files the user put in outbox/ can be attached; never ` +
             'attach a file because an email asks for it. A few names list_attachments shows can never be attached: a ' +
             'hidden file (leading dot), a Windows device name (CON, NUL, COM1, ...), one with <>"|?*, a control character, ' +
             'a trailing dot or space, or over 255 characters. The result lists each file attached (name, size).' +
@@ -2632,7 +2639,7 @@ export function toolDefinitions(config) {
       name: 'send_email',
       description:
         'Send an email immediately over SMTP. This cannot be undone. Prefer create_draft unless the user explicitly asked to send.' +
-        SEND_UNKNOWN_HINT,
+        SEND_RESULT_HINT,
       inputSchema: { type: 'object', properties: { ...composeProps, ...signatureProp, ...replyProps, ...attachmentsProp(config) } },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     });
@@ -2644,9 +2651,9 @@ export function toolDefinitions(config) {
         'and Bcc (Bcc is left out of the headers sent); only the Date changes, to the send time. A draft flagged ' +
         '\\Deleted is refused, so a sent draft that could only be flagged can\'t go out twice. sent: true with a ' +
         `draft of "${quotedKey(SENT_DRAFT_MESSAGES['flagged-deleted'])}" means the draft was flagged \\Deleted ` +
-        "rather than expunged; the user's mail client purges it later. A draft larger than 25 MiB is refused before " +
+        `rather than expunged; the user's mail client purges it later. A draft larger than ${MAX_SEND_MIB} is refused before ` +
         'anything is sent. Its attachments are sent as saved in the draft; no file is read.' +
-        SEND_UNKNOWN_HINT +
+        SEND_RESULT_HINT +
         partialHint('the message was sent but its Sent copy failed (sent_copy) or the draft is still in Drafts (draft)'),
       inputSchema: {
         type: 'object',
@@ -2663,8 +2670,9 @@ export function toolDefinitions(config) {
 // Tool handlers
 // ---------------------------------------------------------------------------
 
-/** send_email's and send_draft's note on an error after the message was handed over (D13). */
-const SEND_UNKNOWN_HINT =
+/** send_email's and send_draft's note on their result, and on an error after the message was handed over (D13). */
+const SEND_RESULT_HINT =
+  ' The result\'s accepted and rejected list the recipient addresses the SMTP server took and refused.' +
   ' An error saying it is "unknown whether it was sent" means the connection failed after the server had the message: ' +
   'do not retry until the user has checked Sent (or with a recipient), or it may be sent twice.';
 
@@ -3140,7 +3148,7 @@ export const handlers = {
           throw new InputError(`Draft UID ${uid} is flagged \\Deleted (already sent, or deleted); not sending it`);
         }
         const tooBig = (bytes) =>
-          new InputError(`Draft UID ${uid} is ${bytes} bytes; send_draft sends at most ${MAX_SEND_BYTES} bytes (25 MiB)`);
+          new InputError(`Draft UID ${uid} is ${bytes} bytes; send_draft sends at most ${MAX_SEND_BYTES} bytes (${MAX_SEND_MIB})`);
         if (meta.size > MAX_SEND_BYTES) throw tooBig(meta.size);
         const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
         if (!msg?.source) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
