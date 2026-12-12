@@ -137,6 +137,15 @@ public static class ImapEmailMcpSavePassword {
 }
 '@
 
+# Standard output as UTF-8 bytes, whatever the console code page: a name with non-ASCII characters then reaches a
+# pipe or a file as written (Write-Output would encode it in the OEM code page), as credentials.js's reader does.
+function Write-Utf8Line([string]$text) {
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($text + [Environment]::NewLine)
+  $out = [Console]::OpenStandardOutput()
+  $out.Write($bytes, 0, $bytes.Length)
+  $out.Flush()
+}
+
 $comment = $null
 $exists = [ImapEmailMcpSavePassword]::Exists($name, [ref]$comment)
 $shown = '"' + $name + '"'
@@ -149,7 +158,7 @@ if ($exists -and $comment -ne $Marker) {
 if ($remove) {
   if (-not $exists) { [Console]::Error.WriteLine("No credential named $shown; nothing removed."); exit 1 }
   [void][ImapEmailMcpSavePassword]::Delete($name)
-  Write-Output "Removed the credential $shown from Windows Credential Manager."
+  Write-Utf8Line "Removed the credential $shown from Windows Credential Manager."
   exit 0
 }
 
@@ -178,8 +187,8 @@ $ok = [ImapEmailMcpSavePassword]::Matches($name, $password)
 $password = $null
 if (-not $ok) { [Console]::Error.WriteLine("Saved $shown, but reading it back did not give the same value."); exit 1 }
 
-Write-Output "Saved the password as $shown in Windows Credential Manager and read it back (not shown)."
+Write-Utf8Line "Saved the password as $shown in Windows Credential Manager and read it back (not shown)."
 # The name as a JSON string, for the client's config file (a name may hold spaces, quotes or a backslash).
 $json = ConvertTo-Json -InputObject $name -Compress
-Write-Output 'Use it in the MCP server''s environment instead of IMAP_PASSWORD (or SMTP_PASSWORD), e.g. in the client''s JSON config:'
-Write-Output ('  "IMAP_PASSWORD_CREDENTIAL": ' + $json)
+Write-Utf8Line 'Use it in the MCP server''s environment instead of IMAP_PASSWORD (or SMTP_PASSWORD), e.g. in the client''s JSON config:'
+Write-Utf8Line ('  "IMAP_PASSWORD_CREDENTIAL": ' + $json)
