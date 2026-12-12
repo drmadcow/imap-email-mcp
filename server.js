@@ -2137,11 +2137,49 @@ async function smtpSend(config, transporter, mail) {
   }
 }
 
-/** Send `mail` over SMTP (smtpTransport, smtpSend) with file and URL access off, on the transport and on the message. */
+/**
+ * The error for an SMTP failure after the message data was handed over (D13): the server may have the message, so
+ * a retry may send it twice. `reason` is the library's message (it carries no credential).
+ */
+const sendUnknown = (reason) =>
+  `The SMTP connection failed after the message was handed over (${reason}), so it is unknown whether it was sent. ` +
+  'Check the Sent folder (if your provider files sent mail itself) or with a recipient before retrying: a retry may send it twice.';
+
+/**
+ * Whether an SMTP error leaves it unknown whether the message was sent: the message data was handed over (nodemailer
+ * pipes it only after the server's 354 to DATA) and the server never answered it (a timeout or a dropped connection:
+ * no reply code). A reply refusing the message, a failure before DATA, or our own message stream failing (ESTREAM:
+ * the data never ended) means it was not sent.
+ */
+const outcomeUnknown = (err, handedOver) => handedOver && typeof err?.responseCode !== 'number' && err?.code !== 'ESTREAM';
+
+/**
+ * Send `mail` over SMTP (smtpTransport, smtpSend) with file and URL access off, on the transport and on the message.
+ * A failure after the message data was handed over is reported as "unknown whether it was sent" (D13), never as a
+ * plain error that invites a retry.
+ */
 export async function sendMessage(config, mail) {
   const transporter = smtpTransport(config);
+  // Set when nodemailer starts writing the message: it pipes the message stream only once the server took DATA.
+  let handedOver = false;
+  transporter.use('stream', (m, done) => {
+    const create = m.message.createReadStream.bind(m.message);
+    m.message.createReadStream = (...rest) => {
+      const stream = create(...rest);
+      const pipe = stream.pipe.bind(stream);
+      stream.pipe = (dest, options) => {
+        handedOver = true;
+        return pipe(dest, options);
+      };
+      return stream;
+    };
+    done();
+  });
   try {
     return await smtpSend(config, transporter, { ...mail, ...NO_CONTENT_ACCESS });
+  } catch (err) {
+    if (outcomeUnknown(err, handedOver)) throw new Error(sendUnknown(err?.message ?? String(err)));
+    throw err;
   } finally {
     transporter.close();
   }
@@ -2589,7 +2627,8 @@ export function toolDefinitions(config) {
     tools.push({
       name: 'send_email',
       description:
-        'Send an email immediately over SMTP. This cannot be undone. Prefer create_draft unless the user explicitly asked to send.',
+        'Send an email immediately over SMTP. This cannot be undone. Prefer create_draft unless the user explicitly asked to send.' +
+        SEND_UNKNOWN_HINT,
       inputSchema: { type: 'object', properties: { ...composeProps, ...signatureProp, ...replyProps, ...attachmentsProp(config) } },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     });
@@ -2603,6 +2642,7 @@ export function toolDefinitions(config) {
         `draft of "${quotedKey(SENT_DRAFT_MESSAGES['flagged-deleted'])}" means the draft was flagged \\Deleted ` +
         "rather than expunged; the user's mail client purges it later. A draft larger than 25 MiB is refused before " +
         'anything is sent. Its attachments are sent as saved in the draft; no file is read.' +
+        SEND_UNKNOWN_HINT +
         partialHint('the message was sent but its Sent copy failed (sent_copy) or the draft is still in Drafts (draft)'),
       inputSchema: {
         type: 'object',
@@ -2618,6 +2658,11 @@ export function toolDefinitions(config) {
 // ---------------------------------------------------------------------------
 // Tool handlers
 // ---------------------------------------------------------------------------
+
+/** send_email's and send_draft's note on an error after the message was handed over (D13). */
+const SEND_UNKNOWN_HINT =
+  ' An error saying it is "unknown whether it was sent" means the connection failed after the server had the message: ' +
+  'do not retry until the user has checked Sent (or with a recipient), or it may be sent twice.';
 
 /** The error for a sending tool while ALLOW_SEND is off. */
 const SEND_DISABLED = {

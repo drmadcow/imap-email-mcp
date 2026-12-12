@@ -343,6 +343,9 @@ Once configured, use natural language:
 - **"IMAP_PASSWORD and IMAP_PASSWORD_CREDENTIAL are both set"** (or the SMTP pair): remove one of the two.
 - **"IMAP_PASSWORD_CREDENTIAL must not start with "-" or contain a NUL character"** (or the SMTP one): rename the credential (a leading `-` would read as an option to `security` or `secret-tool`).
 
+**"unknown whether it was sent"** (`send_email`, `send_draft`)
+- The SMTP connection failed (a timeout, or a dropped connection) after the message data was handed over and before the server answered, so the server may have the message. Check Sent (if your provider files sent mail itself) or ask a recipient before sending again; a retry may send it twice. `send_draft` leaves the draft in Drafts. A refusal (the server's reply, or a failure before the data) is a plain error: nothing was sent.
+
 **Connection timeout**
 - Check your `IMAP_HOST` is correct
 - Verify port 993 is not blocked by firewall
@@ -364,6 +367,7 @@ Once configured, use natural language:
 - `update_draft` counts a new body as already signed only when it holds the signature block this server writes (with the current signature or the draft's own saved block), not any `-- ` line. See [Signature](#signature).
 - A download whose write fails on a file system without file ids (FAT/exFAT, some network shares) leaves the file and names it in `failed`, instead of saying nothing; the server never deletes a file it can't prove it created.
 - `SMTP_SAVE_SENT=auto` recognises Proton Mail Bridge only by an IMAP ID name that starts with "proton" (any case, after leading spaces), not one that merely contains it.
+- `send_email` and `send_draft` report an SMTP failure after the message data was handed over (a timeout or a dropped connection before the server's reply) as "unknown whether it was sent", with advice to check Sent before retrying, instead of a plain error that invites a second send.
 
 ## What changed in 2.0.1
 

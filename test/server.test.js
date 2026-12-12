@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -195,6 +196,51 @@ async function startSmtp({ rejectData = false, onMessage, starttls = false, secu
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return { server, received, auths, port: server.server.address().port };
+}
+
+/**
+ * A bare SMTP server for the failures smtp-server can't stage: 'drop-after-data' reads the whole message (through the
+ * final ".") and drops the connection without a reply; 'drop-before-data' drops it on DATA; 'refuse-rcpt' answers
+ * RCPT TO with 550. `messages` counts the whole messages that arrived.
+ */
+async function startFailingSmtp(fail) {
+  const state = { messages: 0, commands: [] };
+  const server = createNetServer((socket) => {
+    let buf = '';
+    let inData = false;
+    socket.on('error', () => {});
+    socket.write('220 test ESMTP\r\n');
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('latin1');
+      for (;;) {
+        if (inData) {
+          const end = buf.indexOf('\r\n.\r\n');
+          if (end === -1) return;
+          buf = buf.slice(end + 5);
+          inData = false;
+          state.messages++;
+          if (fail === 'drop-after-data') return void socket.destroy();
+          socket.write('250 OK\r\n');
+          continue;
+        }
+        const i = buf.indexOf('\r\n');
+        if (i === -1) return;
+        const verb = buf.slice(0, i).split(' ')[0].toUpperCase();
+        buf = buf.slice(i + 2);
+        state.commands.push(verb);
+        if (verb === 'EHLO' || verb === 'HELO') socket.write('250 test\r\n');
+        else if (verb === 'RCPT') socket.write(fail === 'refuse-rcpt' ? '550 No such user\r\n' : '250 OK\r\n');
+        else if (verb === 'DATA') {
+          if (fail === 'drop-before-data') return void socket.destroy();
+          inData = true;
+          socket.write('354 Go ahead\r\n');
+        } else if (verb === 'QUIT') return void socket.end('221 Bye\r\n');
+        else socket.write('250 OK\r\n');
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { server, state, port: server.address().port };
 }
 
 async function connectMcp(env) {
@@ -1885,6 +1931,77 @@ describe('nodemailer content access', () => {
     } finally {
       await new Promise((resolve) => smtp.server.close(resolve));
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('SMTP failure after the message was handed over (D13)', () => {
+  const UNKNOWN = /^Error: The SMTP connection failed after the message was handed over \(.+\), so it is unknown whether it was sent\. Check the Sent folder .* before retrying: a retry may send it twice\.$/;
+  let imap;
+  let port;
+  before(async () => {
+    imap = await startImap('gmail');
+    port = imap.address().port;
+  });
+  after(async () => {
+    await new Promise((resolve) => imap.close(resolve));
+  });
+  /** `fn(mcp, smtp)` with an MCP client sending through a startFailingSmtp(fail) server. */
+  async function through(fail, fn) {
+    const smtp = await startFailingSmtp(fail);
+    const mcp = await connectMcp(envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.port), SMTP_SECURE: 'false' }));
+    try {
+      await fn(mcp, smtp);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => smtp.server.close(resolve));
+    }
+  }
+  const draftLeft = async (subject) =>
+    (await inspect(port, LAYOUTS.gmail.drafts)).filter((m) => m.parsed.subject === subject && !m.flags.includes('\\Deleted'));
+
+  it('send_email and send_draft: a connection dropped after the data, before the reply, is "unknown whether it was sent"', async () => {
+    await through('drop-after-data', async (mcp, smtp) => {
+      const sent = await call(mcp, 'send_email', { to: 'a@example.com', subject: 'd13 email', body: 'x' });
+      assert.match(sent.error ?? JSON.stringify(sent), UNKNOWN);
+      assert.equal(smtp.state.messages, 1, 'the whole message reached the server');
+      await call(mcp, 'create_draft', { to: 'a@example.com', subject: 'd13 draft', body: 'x' });
+      const [draft] = await draftLeft('d13 draft');
+      const res = await call(mcp, 'send_draft', { uid: draft.uid });
+      assert.match(res.error ?? JSON.stringify(res), UNKNOWN);
+      assert.equal(smtp.state.messages, 2);
+      assert.equal((await draftLeft('d13 draft')).length, 1, 'the draft is left as it was');
+      assert.ok(!(await inspect(port, LAYOUTS.gmail.sent)).some((m) => /^d13 /.test(m.parsed.subject)), 'no Sent copy');
+    });
+  });
+
+  it('a refusal before DATA, or a connection dropped on DATA, stays a plain error (nothing was handed over)', async () => {
+    for (const fail of ['refuse-rcpt', 'drop-before-data']) {
+      await through(fail, async (mcp, smtp) => {
+        const sent = await call(mcp, 'send_email', { to: 'a@example.com', subject: `d13 ${fail}`, body: 'x' });
+        assert.ok(sent.error, JSON.stringify(sent));
+        assert.doesNotMatch(sent.error, /unknown whether/, fail);
+        if (fail === 'refuse-rcpt') assert.match(sent.error, /550 No such user/);
+        await call(mcp, 'create_draft', { to: 'a@example.com', subject: `d13 draft ${fail}`, body: 'x' });
+        const [draft] = await draftLeft(`d13 draft ${fail}`);
+        const res = await call(mcp, 'send_draft', { uid: draft.uid });
+        assert.ok(res.error && !/unknown whether/.test(res.error), `${fail}: ${res.error}`);
+        assert.equal(smtp.state.messages, 0, `${fail}: no message reached the server`);
+        assert.ok(!smtp.state.commands.includes('DATA') || fail === 'drop-before-data', fail);
+      });
+    }
+  });
+
+  it('a reply refusing the message after its data is a plain error too: the server said it was not taken', async () => {
+    const refusing = await startSmtp({ rejectData: true });
+    const mcp = await connectMcp(envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(refusing.port), SMTP_SECURE: 'false' }));
+    try {
+      const sent = await call(mcp, 'send_email', { to: 'a@example.com', subject: 'd13 refused', body: 'x' });
+      assert.match(sent.error, /Message refused/);
+      assert.doesNotMatch(sent.error, /unknown whether/);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => refusing.server.close(resolve));
     }
   });
 });
