@@ -3740,6 +3740,26 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual((await attachmentsOf((await draft('b10 cids 2')).raw)).map((a) => a.filename).sort(), [...shown].sort());
     });
 
+    it('update_draft: a cid: link counts only in src=, href= and CSS url(), with entities, CSS escapes and nested parentheses read', async () => {
+      const img = (cid, name) =>
+        `--RR\r\nContent-Type: image/png\r\nContent-ID: <${cid}>\r\nContent-Disposition: inline; filename="${name}"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n`;
+      const html =
+        '<style>.a { background: url( "cid:st1" ) }</style>' +
+        '<p style="background: url(cid:nest(1))">a</p><p style="background:url(cid:esc\\(2\\))">b</p>' +
+        '<p style="background: url(&quot;cid:q3&quot;)">c</p><img src="cid:amp&amp;2"><a href=\'cid:hr1\'>d</a>' +
+        // Not links: prose, title=, name=, an alt that mentions src=
+        '<p title="cid:title1" name=cid:name1 alt="src=cid:alt1">prose cid:prose1 and url(cid:prose2)</p>';
+      const related =
+        'Content-Type: multipart/related; boundary="RR"\r\n\r\n--RR\r\nContent-Type: text/html\r\n\r\n' + html + '\r\n' +
+        img('st1', 'st1.png') + img('nest(1)', 'nest.png') + img('esc(2)', 'esc.png') + img('q3', 'q3.png') + img('amp&2', 'amp.png') +
+        img('hr1', 'hr1.png') + img('title1', 'title1.png') + img('name1', 'name1.png') + img('alt1', 'alt1.png') +
+        img('prose1', 'prose1.png') + img('prose2', 'prose2.png') + '--RR--';
+      await appendRaw(port, L.drafts, 'From: me@example.com\r\nTo: x@example.com\r\nSubject: b10 links\r\n' + mime('mixed', [related]));
+      const res = await call(mcp, 'update_draft', { uid: await draftUid('b10 links'), subject: 'b10 links 2', attachments: [] });
+      const shown = ['st1.png', 'nest.png', 'esc.png', 'q3.png', 'amp.png', 'hr1.png'];
+      assert.deepEqual(res.kept_attachments, shown.map((filename) => ({ filename, size: 6 })), JSON.stringify(res));
+    });
+
     it('update_draft keeps each stored part with the type and charset it declares, also unnamed, inline, encoded-name and empty ones', async () => {
       const latin = Buffer.from('caf\u00e9', 'latin1');
       const part = (headers, content) => `${headers}\r\nContent-Transfer-Encoding: base64\r\n\r\n${Buffer.from(content).toString('base64')}`;
@@ -4076,7 +4096,7 @@ describe('attachments: limits of a whole message, swaps and the read (B10)', () 
         assert.deepEqual(opened, ['ok.txt'], 'the second name is never read');
         // Attached by a case variant: under the file's own name
         const variant = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 variant', body: 'x', attachments: ['OK.TXT'] });
-        assert.deepEqual(variant.attachments, [{ name: 'OK.TXT', size: 4 }]);
+        assert.deepEqual(variant.attachments, [{ name: 'OK.TXT', attached_as: 'ok.txt', size: 4 }], 'the real name is reported too');
         const saved = (await inspect(port, LAYOUTS.gmail.drafts)).find((m) => m.parsed.subject === 'b10 variant');
         assert.deepEqual((await attachmentsOf(saved.raw)).map((a) => a.filename), ['ok.txt']);
       } else {
@@ -4087,7 +4107,7 @@ describe('attachments: limits of a whole message, swaps and the read (B10)', () 
       const long = await call(mcp, 'create_draft', { to: 'r@example.com', subject: 'b10 short', body: 'x', attachments: ['AVERYL~1.TXT'] });
       if (existsSync(join(s.outbox, 'B10HID~1'))) {
         assert.equal(hidden.error, 'Error: outbox/B10HID~1 is another name for ".b10hidden", which can\'t be attached: it starts with a dot (hidden files are never attached); nothing was saved or sent');
-        assert.deepEqual(long.attachments, [{ name: 'AVERYL~1.TXT', size: 4 }], JSON.stringify(long));
+        assert.deepEqual(long.attachments, [{ name: 'AVERYL~1.TXT', attached_as: 'averylongname.txt', size: 4 }], JSON.stringify(long));
         const saved = (await inspect(port, LAYOUTS.gmail.drafts)).find((m) => m.parsed.subject === 'b10 short');
         assert.deepEqual((await attachmentsOf(saved.raw)).map((a) => [a.filename, a.content.toString()]), [['averylongname.txt', 'LONG']]);
       } else {

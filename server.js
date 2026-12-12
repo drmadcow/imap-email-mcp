@@ -1189,8 +1189,9 @@ function parseAttachments(config, args) {
 
 /**
  * The `size` bytes of `fd` (its fstat size, already checked against the limit), read into one buffer from the start,
- * with one byte of room to see the file grow; null when the handle didn't give exactly `size` bytes (it was written
- * to, grown or cut, after the check), so a file being changed is never attached half-written.
+ * with one byte of room to see the file grow; null when the handle didn't give exactly `size` bytes: a file whose size
+ * changes (it grew or was cut after the check) is never attached half-written. A rewrite that keeps the same length
+ * during the read is not detected.
  */
 function readHandle(fd, size) {
   const buf = Buffer.allocUnsafe(size + 1);
@@ -1322,8 +1323,12 @@ function outboxAttachments(config, args) {
   return names === undefined ? undefined : readAttachments(config, names);
 }
 
-/** A result's list of the files attached: name and size in bytes. */
-const attachedList = (files) => files.map((f) => ({ name: f.name, size: f.size }));
+/**
+ * A result's list of the files attached: the name asked for and size in bytes, plus attached_as, the file's real name
+ * the message carries, when that differs (a case variant or a short 8.3 name).
+ */
+const attachedList = (files) =>
+  files.map((f) => ({ name: f.name, ...(f.attachment.filename !== f.name ? { attached_as: f.attachment.filename } : {}), size: f.size }));
 
 /** A charset parameter as a bare token (RFC 2978 names: letters, digits and a few marks). */
 const CHARSET = /^[a-z0-9][a-z0-9!#$%&'+^_`{}~.-]{0,39}$/i;
@@ -1356,28 +1361,125 @@ function keptAttachments(parsed) {
   });
 }
 
+/** HTML character references in an attribute value decoded: &amp; &quot; &apos; &lt; &gt; and numeric ones. */
+function decodeEntities(value) {
+  const named = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>' };
+  return value.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|quot|apos|lt|gt));?/gi, (whole, dec, hex, name) => {
+    if (name) return named[name.toLowerCase()];
+    const cp = dec ? Number(dec) : parseInt(hex, 16);
+    return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : whole;
+  });
+}
+
+/** CSS escapes decoded: a backslash and 1-6 hex digits (and one space after them), or a backslash and any character. */
+const decodeCssEscapes = (value) =>
+  value.replace(/\\(?:([0-9a-f]{1,6})[ \t\r\n\f]?|([\s\S]))/gi, (whole, hex, ch) => {
+    if (ch !== undefined) return ch;
+    const cp = parseInt(hex, 16);
+    return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : '\ufffd';
+  });
+
 /**
- * Whether a kept attachment is an image the HTML shows (a cid: link to its Content-ID): when update_draft's
- * attachments replace the draft's files, these stay, so the body never points at a part that is gone. A link is the
- * whole value after cid:, ended where its attribute or url() ends: at the quote before cid: when there is one (so a
- * Content-ID may hold the other quote, parentheses or anything else keptAttachments keeps), at ")" after "url(", else
- * at whitespace or ">". It matches as written or URL-decoded (RFC 2392), ignoring case, so cid:logo1 never keeps a
- * part "logo", and cid:a%40b shows both a part "a@b" and one named "a%40b" verbatim.
+ * The value of each url(...) in CSS text, escapes decoded: a quoted one to its closing quote (a backslash escapes
+ * the next character); an unquoted one to the ")" that closes it, counting nested parentheses and skipping escaped
+ * ones, so url(cid:paren(1)) and url(cid:paren\(1\)) both give cid:paren(1). One pass: each url( is read from where
+ * the last one ended, so an unclosed one ends the scan.
+ */
+function cssUrls(css) {
+  const out = [];
+  const start = /url\(\s*/gi;
+  let m;
+  while ((m = start.exec(css))) {
+    let i = start.lastIndex;
+    const quote = css[i] === '"' || css[i] === "'" ? css[i] : null;
+    let raw = '';
+    if (quote) {
+      for (i++; i < css.length && css[i] !== quote; i++) {
+        if (css[i] === '\\' && i + 1 < css.length) raw += css[i++];
+        raw += css[i];
+      }
+    } else {
+      for (let depth = 0; i < css.length; i++) {
+        const c = css[i];
+        if (c === '\\' && i + 1 < css.length) {
+          raw += c + css[++i];
+          continue;
+        }
+        if (c === '(') depth++;
+        else if (c === ')' && depth-- === 0) break;
+        raw += c;
+      }
+      raw = raw.trimEnd();
+    }
+    out.push(decodeCssEscapes(raw));
+    start.lastIndex = i + 1;
+  }
+  return out;
+}
+
+/** An attribute in a start tag's text: its name, then a double-quoted, single-quoted or unquoted value. */
+const HTML_ATTRIBUTE = /(?:^|\s)([a-z][a-z0-9:_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+
+/**
+ * Every link an HTML body uses for an image or resource: each src= and href= attribute's value, and each url(...) in
+ * a style= attribute or a <style> element, with character references decoded in attribute values (cid:amp&amp;2 is
+ * cid:amp&2) and CSS escapes in url(). Text between tags (prose) and other attributes (title=, name=) hold no link.
+ * One pass over the HTML: a start tag runs to the first ">" outside a quoted value, and an unclosed tag or <style>
+ * ends the scan.
+ */
+function htmlLinks(html) {
+  const links = [];
+  const lower = html.toLowerCase();
+  let i = 0;
+  while ((i = html.indexOf('<', i)) !== -1) {
+    if (!/[a-z]/i.test(html[i + 1] ?? '')) {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    let quote = null;
+    let last = '';
+    for (; j < html.length; j++) {
+      const c = html[j];
+      if (quote) {
+        if (c === quote) quote = null;
+      } else if ((c === '"' || c === "'") && last === '=') quote = c;
+      else if (c === '>') break;
+      if (!/\s/.test(c)) last = c;
+    }
+    if (j >= html.length) break;
+    const tag = html.slice(i + 1, j);
+    const nameEnd = tag.search(/[\s/]|$/);
+    for (const m of tag.slice(nameEnd).matchAll(HTML_ATTRIBUTE)) {
+      const name = m[1].toLowerCase();
+      const value = decodeEntities(m[2] ?? m[3] ?? m[4] ?? '');
+      if (name === 'src' || name === 'href') links.push(value.trim());
+      else if (name === 'style') links.push(...cssUrls(value));
+    }
+    i = j + 1;
+    if (tag.slice(0, nameEnd).toLowerCase() === 'style') {
+      const close = lower.indexOf('</style', i);
+      links.push(...cssUrls(html.slice(i, close === -1 ? html.length : close)));
+      if (close === -1) break;
+      i = close;
+    }
+  }
+  return links;
+}
+
+/**
+ * Whether a kept attachment is an image the HTML shows (a cid: link to its Content-ID, read by htmlLinks): when
+ * update_draft's attachments replace the draft's files, these stay, so the body never points at a part that is gone.
+ * A link is the whole value after cid:, so a Content-ID may hold quotes, parentheses or anything else keptAttachments
+ * keeps. It matches as written or URL-decoded (RFC 2392), ignoring case, so cid:logo1 never keeps a part "logo", and
+ * cid:a%40b shows both a part "a@b" and one named "a%40b" verbatim.
  */
 function shownInHtml(a, html) {
   if (!a.cid || typeof html !== 'string') return false;
   const want = a.cid.toLowerCase();
-  for (const { index } of html.matchAll(/cid:/gi)) {
-    const before = html[index - 1];
-    const from = index + 4;
-    let to;
-    if (before === '"' || before === "'") to = html.indexOf(before, from);
-    else if (before === '(') to = html.indexOf(')', from);
-    else {
-      const n = html.slice(from).search(/[\s>]/);
-      to = n === -1 ? -1 : from + n;
-    }
-    const link = html.slice(from, to === -1 ? html.length : to).toLowerCase();
+  for (const value of htmlLinks(html)) {
+    if (!/^cid:/i.test(value)) continue;
+    const link = value.slice(4).toLowerCase();
     let decoded = link;
     try {
       decoded = decodeURIComponent(link);
@@ -1391,7 +1493,9 @@ function shownInHtml(a, html) {
 
 /**
  * A message's raw size checked against MAX_SEND_BYTES when it carries files from outbox/ (base64 makes them about a
- * third larger), so a draft is never saved that send_draft would refuse and no oversized message is sent.
+ * third larger), so a draft is never saved that send_draft would refuse and no oversized message is sent. Without
+ * files from outbox/ it isn't checked: update_draft's kept parts (also with attachments: [], keeping an image the HTML
+ * shows) are the stored draft's own, so the new draft is never bigger than the stored one plus the new text.
  */
 function checkMessageSize(raw, files) {
   if (files?.length && raw.length > MAX_SEND_BYTES) {
