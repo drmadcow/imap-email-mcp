@@ -135,3 +135,13 @@ pi's fix check 1 of `eddd6a7`: all step-2 items closed or recorded; four new fin
 - New-1 `server.js` `readAttachments`/`attachedList`: a result's `name` is the name asked for (`OK.TXT`, `AVERYL~1.TXT`) while the part carries the real name; report the real name too.
 - New-3 `server.js` `checkMessageSize`: the bound runs only with files from `outbox/`, so `attachments: []` keeping a shown image skips it (the message is never bigger than the stored draft, as the spec's carve-out allows); say so in the docstring or include kept parts.
 - New-4 `server.js` `readHandle` docstring and the R2 row: only a size change is detected, not a same-length rewrite during the read; say "a file whose size changes".
+
+### B10 review (PR #11), step 2 after fix check 2
+
+pi's fix check 2 of `9f92d1c`: New-2 fixed, New-1/3/4 correctly recorded; three new findings, all on the `cid:` match.
+
+| Finding | Outcome |
+|---|---|
+| New-5 the token ended at `"`, `'`, `(`, `)`, which a kept Content-ID may hold, so an image the HTML shows (`cid:paren(1)`, `cid:it's`) was dropped | Defect, fixed: the link ends where its attribute or `url()` ends (the quote before `cid:`, `)` after `url(`, else whitespace or `>`). Test extended: quoted, unquoted and `url()` links, cids with `(`, `)`, `'` |
+| New-6 decoded only, so a Content-ID holding `%40` verbatim no longer matched the link as stored | Fixed with New-5 (the neighbouring case, so code too): the link matches as written or URL-decoded. Test: `cid:pct%40verbatim` |
+| New-7 docstring said "bracket" | Fixed with New-5's docstring |

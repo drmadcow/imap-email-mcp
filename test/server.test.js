@@ -3129,17 +3129,20 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.deepEqual(await parts('b10 shown 4'), []);
     });
 
-    it('update_draft: an image stays only when the HTML links its whole Content-ID, URL-decoded', async () => {
+    it('update_draft: an image stays only when the HTML links its whole Content-ID, as written or URL-decoded', async () => {
       const img = (cid, name) =>
         `--RR\r\nContent-Type: image/png\r\nContent-ID: <${cid}>\r\nContent-Disposition: inline; filename="${name}"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n`;
       const related =
         'Content-Type: multipart/related; boundary="RR"\r\n\r\n--RR\r\nContent-Type: text/html\r\n\r\n' +
-        `<p><img src="cid:logo1"><img src='cid:pic%40example.com'></p>\r\n` +
-        img('logo', 'prefix.png') + img('logo1', 'logo1.png') + img('pic@example.com', 'pic.png') + '--RR--';
+        `<p><img src="cid:logo1"><img src='cid:pic%40example.com'><img src="cid:paren(1)"><img src="cid:it's">` +
+        `<img src='cid:pct%40verbatim'><img src=cid:un1 alt=x><span style="background: url(cid:bg1)">x</span></p>\r\n` +
+        img('logo', 'prefix.png') + img('logo1', 'logo1.png') + img('pic@example.com', 'pic.png') + img('paren(1)', 'paren.png') +
+        img("it's", 'its.png') + img('pct%40verbatim', 'pct.png') + img('un1', 'un1.png') + img('bg1', 'bg1.png') + '--RR--';
       await appendRaw(port, L.drafts, 'From: me@example.com\r\nTo: x@example.com\r\nSubject: b10 cids\r\n' + mime('mixed', [related]));
       const res = await call(mcp, 'update_draft', { uid: await draftUid('b10 cids'), subject: 'b10 cids 2', attachments: [] });
-      assert.deepEqual(res.kept_attachments, [{ filename: 'logo1.png', size: 6 }, { filename: 'pic.png', size: 6 }], JSON.stringify(res));
-      assert.deepEqual((await attachmentsOf((await draft('b10 cids 2')).raw)).map((a) => a.filename).sort(), ['logo1.png', 'pic.png']);
+      const shown = ['logo1.png', 'pic.png', 'paren.png', 'its.png', 'pct.png', 'un1.png', 'bg1.png'];
+      assert.deepEqual(res.kept_attachments, shown.map((filename) => ({ filename, size: 6 })), JSON.stringify(res));
+      assert.deepEqual((await attachmentsOf((await draft('b10 cids 2')).raw)).map((a) => a.filename).sort(), [...shown].sort());
     });
 
     it('update_draft keeps each stored part with the type and charset it declares, also unnamed, inline, encoded-name and empty ones', async () => {

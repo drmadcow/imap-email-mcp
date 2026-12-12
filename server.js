@@ -1294,20 +1294,32 @@ function keptAttachments(parsed) {
 /**
  * Whether a kept attachment is an image the HTML shows (a cid: link to its Content-ID): when update_draft's
  * attachments replace the draft's files, these stay, so the body never points at a part that is gone. A link is the
- * whole token after cid: (up to a quote, space, <, > or bracket), URL-decoded (RFC 2392), so cid:logo1 never keeps a
- * part "logo" and cid:a%40b shows the part "a@b".
+ * whole value after cid:, ended where its attribute or url() ends: at the quote before cid: when there is one (so a
+ * Content-ID may hold the other quote, parentheses or anything else keptAttachments keeps), at ")" after "url(", else
+ * at whitespace or ">". It matches as written or URL-decoded (RFC 2392), ignoring case, so cid:logo1 never keeps a
+ * part "logo", and cid:a%40b shows both a part "a@b" and one named "a%40b" verbatim.
  */
 function shownInHtml(a, html) {
   if (!a.cid || typeof html !== 'string') return false;
   const want = a.cid.toLowerCase();
-  for (const [, link] of html.matchAll(/cid:([^\s"'<>()]+)/gi)) {
-    let ref = link;
+  for (const { index } of html.matchAll(/cid:/gi)) {
+    const before = html[index - 1];
+    const from = index + 4;
+    let to;
+    if (before === '"' || before === "'") to = html.indexOf(before, from);
+    else if (before === '(') to = html.indexOf(')', from);
+    else {
+      const n = html.slice(from).search(/[\s>]/);
+      to = n === -1 ? -1 : from + n;
+    }
+    const link = html.slice(from, to === -1 ? html.length : to).toLowerCase();
+    let decoded = link;
     try {
-      ref = decodeURIComponent(link);
+      decoded = decodeURIComponent(link);
     } catch {
       // not valid percent-encoding: compared as written
     }
-    if (ref.toLowerCase() === want) return true;
+    if (link === want || decoded === want) return true;
   }
   return false;
 }
