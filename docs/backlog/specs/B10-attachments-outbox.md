@@ -145,3 +145,9 @@ pi's fix check 2 of `9f92d1c`: New-2 fixed, New-1/3/4 correctly recorded; three 
 | New-5 the token ended at `"`, `'`, `(`, `)`, which a kept Content-ID may hold, so an image the HTML shows (`cid:paren(1)`, `cid:it's`) was dropped | Defect, fixed: the link ends where its attribute or `url()` ends (the quote before `cid:`, `)` after `url(`, else whitespace or `>`). Test extended: quoted, unquoted and `url()` links, cids with `(`, `)`, `'` |
 | New-6 decoded only, so a Content-ID holding `%40` verbatim no longer matched the link as stored | Fixed with New-5 (the neighbouring case, so code too): the link matches as written or URL-decoded. Test: `cid:pct%40verbatim` |
 | New-7 docstring said "bracket" | Fixed with New-5's docstring |
+
+#### Leftover nits (fix check 3)
+
+- New-8 `server.js` `shownInHtml`: inside an unquoted `url(` the link ends at the first `)`, so `url(cid:paren(1))` (or `paren\(1\)`) doesn't keep the part; count paren depth or read CSS escapes.
+- New-9 `server.js` `shownInHtml`: an entity-escaped link (`cid:amp&amp;2`) is compared as written; unescape `&amp;`, `&quot;`, `&#39;` and the like first, or document it.
+- New-10 `server.js` `shownInHtml`: any `cid:` in the HTML counts, also in prose or `title=`/`name=`, so such a part stays (bounded: one extra inline part, listed in `kept_attachments`); read only `src=`, `href=` and `url(`.
