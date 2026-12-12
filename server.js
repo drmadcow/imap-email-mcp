@@ -69,22 +69,38 @@ function envInt(env, name, fallback, invalid) {
   return n;
 }
 
+/** A credential name from the environment (trimmed); blank is unset. */
+function envName(env, name) {
+  const raw = env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  return String(raw).trim();
+}
+
 export function loadConfig(env = process.env) {
   const invalid = [];
   const imapUser = env.IMAP_USER;
   const imapPass = env.IMAP_PASSWORD;
+  // A stored credential's name, read by index.js at startup (credentials.js) when the password itself isn't set.
+  const imapCredential = envName(env, 'IMAP_PASSWORD_CREDENTIAL');
+  const smtpCredential = envName(env, 'SMTP_PASSWORD_CREDENTIAL');
   const smtpHost = env.SMTP_HOST || env.IMAP_HOST;
   // IMAP_AUTH_TIMEOUT is the 1.x name, kept as a fallback.
   const connectionTimeoutVar =
     env.IMAP_CONNECTION_TIMEOUT !== undefined ? 'IMAP_CONNECTION_TIMEOUT' : 'IMAP_AUTH_TIMEOUT';
   return {
     invalid,
+    // Both a password and a credential name set: reported by validateConfig as ambiguous.
+    passwordConflicts: [
+      Boolean(imapPass) && imapCredential && 'IMAP',
+      Boolean(env.SMTP_PASSWORD) && smtpCredential && 'SMTP',
+    ].filter(Boolean),
     imap: {
       host: env.IMAP_HOST,
       port: envInt(env, 'IMAP_PORT', 993, invalid),
       secure: env.IMAP_TLS !== 'false',
       user: imapUser,
       pass: imapPass,
+      passCredential: imapCredential,
       rejectUnauthorized: env.IMAP_TLS_REJECT_UNAUTHORIZED !== 'false',
       // With IMAP_TLS=false: log in only after STARTTLS has upgraded the connection.
       requireTls: envTrueFalse(env, 'IMAP_REQUIRE_TLS', true, invalid),
@@ -96,7 +112,9 @@ export function loadConfig(env = process.env) {
       port: envInt(env, 'SMTP_PORT', 465, invalid),
       secure: env.SMTP_SECURE !== 'false',
       user: env.SMTP_USER || imapUser,
-      pass: env.SMTP_PASSWORD || imapPass,
+      // SMTP falls back to the IMAP password, unless it names its own credential; resolvePasswords fills in the rest.
+      pass: env.SMTP_PASSWORD || (smtpCredential ? undefined : imapPass),
+      passCredential: smtpCredential,
       rejectUnauthorized: env.SMTP_TLS_REJECT_UNAUTHORIZED !== 'false',
       // With SMTP_SECURE=false: authenticate and send only after STARTTLS has upgraded the connection.
       requireTls: envTrueFalse(env, 'SMTP_REQUIRE_TLS', true, invalid),
@@ -123,8 +141,19 @@ export function validateConfig(config) {
   const missing = [];
   if (!config.imap.host) missing.push('IMAP_HOST');
   if (!config.imap.user) missing.push('IMAP_USER');
-  if (!config.imap.pass) missing.push('IMAP_PASSWORD');
+  if (!config.imap.pass && !config.imap.passCredential) missing.push('IMAP_PASSWORD (or IMAP_PASSWORD_CREDENTIAL)');
   const problems = missing.length ? [`Missing required environment variables: ${missing.join(', ')}`] : [];
+  for (const kind of config.passwordConflicts || []) {
+    problems.push(`${kind}_PASSWORD and ${kind}_PASSWORD_CREDENTIAL are both set: set only one`);
+  }
+  for (const [variable, name] of [
+    ['IMAP_PASSWORD_CREDENTIAL', config.imap.passCredential],
+    ['SMTP_PASSWORD_CREDENTIAL', config.smtp.passCredential],
+  ]) {
+    if (name && (name.startsWith('-') || name.includes('\0'))) {
+      problems.push(`${variable} must not start with "-" or contain a NUL character`);
+    }
+  }
   problems.push(...(config.invalid || []));
   if (config.maxBodyChars < MIN_CHARS || config.maxBodyChars > MAX_CHARS_CEILING) {
     problems.push(`MAX_BODY_CHARS must be from ${MIN_CHARS} to ${MAX_CHARS_CEILING} (got ${config.maxBodyChars})`);

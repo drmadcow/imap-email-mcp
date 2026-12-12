@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node index.js",
-    "test": "node --test test/server.test.js"
+    "test": "node --test test/server.test.js test/credentials.test.js"
   },
   "keywords": [
     "mcp",
@@ -55,6 +55,9 @@
   "files": [
     "index.js",
     "server.js",
+    "credentials.js",
+    "save-password.ps1",
+    "save-password.sh",
     ".env.example"
   ]
 }
