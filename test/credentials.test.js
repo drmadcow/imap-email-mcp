@@ -510,6 +510,21 @@ describe('save-password.sh on Linux, with stand-ins for uname and secret-tool (B
     }
   });
 
+  it('the printed line is JSON for a name with any control character', async () => {
+    const k = keyring([]);
+    try {
+      const name = `ctl \x01 \x0b \x0c \x1f \t tab\nline "q" \\ end`;
+      const r = await k.run([name], 'pw\n');
+      assert.equal(r.code, 0, r.stderr);
+      assert.equal(k.items()[0].attrs.service, name, 'the name reached secret-tool unchanged');
+      const line = r.stdout.split('\n').find((l) => l.includes('"IMAP_PASSWORD_CREDENTIAL":'));
+      assert.ok(line, r.stdout);
+      assert.equal(JSON.parse(`{${line}}`).IMAP_PASSWORD_CREDENTIAL, name);
+    } finally {
+      k.cleanup();
+    }
+  });
+
   it('refuses a name another program already uses, for saving and for --remove, and leaves that item alone', async () => {
     const foreign = { attrs: { service: 'shared', application: 'other-app' }, secret: 'theirs' };
     const k = keyring([foreign]);

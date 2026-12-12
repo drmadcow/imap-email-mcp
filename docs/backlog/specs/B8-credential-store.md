@@ -87,3 +87,17 @@ README "Keeping your password out of the config" with the scripts; `.env.example
 | C6 Windows read errors other than not-found are "exit 1" | Fixed: the script exits 3 when `CredReadW` fails otherwise ("Credential Manager refused the read (exit 3)"); `Add-Type` stays outside the catch, so a compile failure is still exit 1. Tests: the reason, and the script's shape. |
 | C7 embeddings must call `resolvePasswords` | Fixed: one line in the README's Development section. |
 | (own) `save-password.sh` ships in `files`; a Windows checkout (autocrlf) would pack it with CRLF | `.gitattributes`: `*.sh text eol=lf`. |
+
+### B8 review (PR #9), step 2 after fix check 1
+
+| Finding | Outcome |
+|---|---|
+| N1 `save-password.sh`'s JSON line leaves control characters other than tab, CR and LF raw (not JSON) | Defect, fixed: `json_string` escapes backslash, quote and every character 0x01-0x1F as `\u00XX`, with quoted (literal) replacements. Test: a name with 0x01, 0x0B, 0x0C, 0x1F, tab, newline, a quote and a backslash prints a line that parses back to the name (fails against d566a76: "Bad control character"). |
+| N2, N3, test text lock | Nits: recorded below. |
+
+#### Leftover nits (fix check 1)
+
+- N2 `save-password.ps1:183-185`: the JSON line is written in the console code page; on screen a non-ASCII name is right, but through a pipe it doesn't round-trip (write it as UTF-8 bytes, as `credentials.js`'s script does).
+- N3a `save-password.sh:76`: the macOS half of the foreign-name guard (`security find-generic-password -s`, `-a`) has no test (a `Darwin` stand-in and a stand-in `security` would pin the script's logic).
+- N3b `README.md:165`: "refuse a name another program's credential already uses" omits the limit that an item another program adds after the script saved one is not detected (recorded in step 2's F2 row).
+- `test/credentials.test.js:87-88`: the exit-3 check locks the Windows script's text (the behaviour is pinned by the failures table too); say so in a comment or drop the `indexOf` pair.

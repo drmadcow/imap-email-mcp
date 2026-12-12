@@ -131,11 +131,18 @@ else
 fi
 
 echo "Saved the password as \"$name\" in $store and read it back (not shown)."
-# The name as a JSON string, for the client's config file (a name may hold spaces, quotes or a backslash).
-json=${name//\\/\\\\}
-json=${json//\"/\\\"}
-json=${json//$'\t'/\\t}
-json=${json//$'\r'/\\r}
-json=${json//$'\n'/\\n}
+# The name as a JSON string, for the client's config file: backslash and quote escaped, and every control character
+# (0x01-0x1F; a NUL can't be in an argument) as \u00XX. The replacements are quoted, so they are taken literally.
+json_string() {
+  local s=$1 bs='\' q='"' i c u
+  s=${s//"$bs"/"$bs$bs"}
+  s=${s//"$q"/"$bs$q"}
+  for ((i = 1; i < 32; i++)); do
+    printf -v c "\\$(printf '%03o' "$i")"
+    printf -v u '\\u%04x' "$i"
+    s=${s//"$c"/"$u"}
+  done
+  printf '"%s"' "$s"
+}
 echo "Use it in the MCP server's environment instead of IMAP_PASSWORD (or SMTP_PASSWORD), e.g. in the client's JSON config:"
-echo "  \"IMAP_PASSWORD_CREDENTIAL\": \"$json\""
+echo "  \"IMAP_PASSWORD_CREDENTIAL\": $(json_string "$name")"
