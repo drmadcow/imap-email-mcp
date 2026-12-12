@@ -152,11 +152,11 @@ Add to your config file:
 | Tool | Description |
 |------|-------------|
 | `list_folders` | List folders with their special use (Drafts, Sent, Trash...) |
-| `list_emails` | Most recently received emails in a folder; `unseen_only`, `since_date` and `before_date` combine |
-| `get_email` | Read one email (text, optional HTML, attachment names); long bodies are read in windows (`max_chars`, `offset`, and `html_offset` for the HTML); does not mark it read |
-| `search_emails` | Search by subject, from, to, body, dates, unread |
-| `list_drafts` | List drafts |
-| `get_draft` | Read one draft, with its HTML |
+| `list_emails` | Most recently received emails in a folder; `unseen_only`, `since_date` and `before_date` combine. Each has `seen`, `flagged`, `has_attachments` and a `preview` (up to 160 characters of its text; `previews: false` leaves it out) |
+| `get_email` | Read one email (text, optional HTML, attachments with an `index`, embedded images marked `embedded: true`); long bodies are read in windows (`max_chars`, `offset`, and `html_offset` for the HTML); does not mark it read |
+| `search_emails` | Search by subject, from, to, body, `text` (anywhere), dates, unread, `flagged`, `has_attachment`; `all_folders: true` searches every folder except Trash and Junk. Results as in `list_emails` |
+| `list_drafts` | List drafts, with the same fields as `list_emails` |
+| `get_draft` | Read one draft, with its HTML; attachments as in `get_email` |
 | `create_draft` | New draft; `reply_to_uid` makes it a threaded reply that quotes the original's text (`quote_original: false` to leave it out); `reply_all: true` also addresses the original's To and Cc, leaving out your own addresses; signed from `SIGNATURE_FILE` when set (`signature: false` to leave it out) |
 | `update_draft` | Replace a draft; omitted fields keep their values; a new body gets the signature unless it already has one |
 | `move_email` | Move one email to another folder |
@@ -166,6 +166,8 @@ Add to your config file:
 | `send_draft` | Send a saved draft exactly as written (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts (only with `ALLOW_SEND`) |
 
 Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
+
+**Listing and search.** Previews are read without marking anything read: the folder is opened read-only and at most 4 KB of the first text part (text/plain, else the HTML's text) is fetched per message. They are the sender's text, like the rest of an email. An attachment is any part that isn't the body text, except an image with a Content-ID inside `multipart/related` (shown in the HTML), which `get_email` and `get_draft` list as `embedded: true` and `has_attachments` doesn't count (`has_attachments` is left out for a message whose structure the server doesn't give). IMAP can't search for attachments, so `has_attachment` checks the newest matches' structure, at most 2,000 per call; the result gives `scanned` (and `scan_limit_reached: true` when the cap stopped it, and `structure_unavailable` for messages the server gave no structure for, which are neither listed nor ruled out) instead of `total_matches`. `all_folders` searches up to 100 selectable folders, INBOX first, skipping Trash and Junk (`folder_limit_reached: true` when there were more); the results carry their `folder`, are merged newest first by received date, and a message in several folders (same Message-ID, as with Gmail labels) is listed once (`duplicates_skipped` counts the copies left out, while `total_matches` adds up each folder's matches, so such a message counts once per folder). A folder that can't be searched is listed in `folders_failed`. With `has_attachment` the 2,000 cap is spent folder by folder, INBOX first, and `folders_not_scanned` lists the folders it never reached. A one-folder `list_emails` or `search_emails` result names its `folder`.
 
 **Replies.** With `reply_to_uid`, To is the original's Reply-To (or From); `reply_all: true` adds its To, and Cc gets its Cc. Your own addresses (the address in `EMAIL_FROM`, `SMTP_USER` and `IMAP_USER`) are left out and each address appears once; if only Cc is left, its first address moves to To. An explicit `to` or `cc` replaces that computed field. Recipients come from the original's address headers, never from its text or display names. The original's plain text is quoted below your body (`On <date>, <sender> wrote:`, each line prefixed `> `, at most 50,000 characters, counted as Unicode code points); with `html`, the same text is added as escaped HTML (the attribution in a `<p>`, the text in a `<blockquote>`). The original's HTML is never copied, so its remote images and scripts stay out of your mail.
 
@@ -265,6 +267,7 @@ Once configured, use natural language:
 - Replies (`create_draft`/`send_email` with `reply_to_uid`) quote the original's text by default (`quote_original: false` to leave it out), and `reply_all: true` also addresses the original's To and Cc. Your own addresses are never a computed recipient, so a reply to a message only you are on is now an error asking for `to`.
 - New: `SIGNATURE_FILE` appends your signature to new mail and replies (`create_draft`, `send_email`, and `update_draft` with a new body), below the body and above the quote; `signature: false` leaves it out. See [Signature](#signature).
 - **Breaking** for servers without STARTTLS: a plain-text start (`IMAP_TLS=false`, `SMTP_SECURE=false`, e.g. ports 143 and 587) now requires STARTTLS before the password is sent (`IMAP_REQUIRE_TLS` and `SMTP_REQUIRE_TLS`, both `true` by default). Before, a server or attacker that didn't offer STARTTLS got the password in clear. To connect to a trusted local server without TLS as before, set `IMAP_REQUIRE_TLS=false` or `SMTP_REQUIRE_TLS=false`.
+- `list_emails`, `search_emails` and `list_drafts` say whether each message is read (`seen`), starred (`flagged`) and has attachments, with a short `preview`; `search_emails` adds `text`, `flagged`, `has_attachment` and `all_folders`, and its text criteria must be one line of at most 1,000 characters. `get_email`'s and `get_draft`'s attachments gain `index` and `embedded`; their `content_type` is the one the message declares. See [Listing and search](#available-tools).
 
 ## Development
 

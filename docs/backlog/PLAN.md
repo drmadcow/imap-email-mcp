@@ -18,7 +18,7 @@ confirmed or approved. Nothing is merged without the owner's say-so.
 | **B3** | Better replies: `reply_all` and a quoted original | S | aylacullen | [B3](specs/B3-reply-all-quote.md) | PR #4 |
 | **B4** | Signature file appended to new mail and replies | S | aylacullen | [B4](specs/B4-signature.md) | PR #5 |
 | **B5** | Require TLS on STARTTLS connections (SMTP and IMAP) | XS | aylacullen | [B5](specs/B5-require-tls.md) | PR #6 |
-| **B6** | Richer listing and search: previews, flags, attachments, starred, any text, all folders | M | aylacullen | [B6](specs/B6-listing-search.md) | To do |
+| **B6** | Richer listing and search: previews, flags, attachments, starred, any text, all folders | M | aylacullen | [B6](specs/B6-listing-search.md) | PR #7 |
 | **B7** | Bulk `mark_email` and `move_email` (a list of UIDs) | S | aylacullen | [B7](specs/B7-bulk-mark-move.md) | To do |
 | **B8** | Password from the OS credential store instead of plain-text config | M | aylacullen | [B8](specs/B8-credential-store.md) | To do |
 | **B9** | Attachment folder and `download_attachment` (received only) | M | JeremyYowell, woshihoujinxin, aylacullen | [B9](specs/B9-attachment-folder-download.md) | To do |

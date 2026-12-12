@@ -249,6 +249,32 @@ function optionalString(args, key) {
   return Object.prototype.hasOwnProperty.call(args, key) && args[key] !== null ? args[key] : undefined;
 }
 
+/** An optional boolean argument: true, false, or undefined when not given; anything else is an error. */
+function optionalBool(args, key) {
+  const v = optionalString(args, key);
+  if (v !== undefined && typeof v !== 'boolean') throw new InputError(`${key} must be true or false`);
+  return v;
+}
+
+/** The longest text a search criterion takes. */
+const MAX_SEARCH_TEXT = 1000;
+
+/**
+ * A search_emails text criterion: one line of text, at most MAX_SEARCH_TEXT characters (Unicode code points, as the
+ * schema's maxLength counts them); blank means not given. imapflow sends it as an IMAP string, never spliced into the
+ * command.
+ */
+function searchText(args, key) {
+  const v = optionalString(args, key);
+  if (v === undefined) return undefined;
+  if (typeof v !== 'string') throw new InputError(`${key} must be text`);
+  if (/[\r\n\0]/.test(v)) throw new InputError(`${key} must be one line of text`);
+  // A code point is one or two UTF-16 units, so only a string between the cap and twice it needs counting.
+  const chars = v.length <= MAX_SEARCH_TEXT ? v.length : v.length > 2 * MAX_SEARCH_TEXT ? Infinity : [...v].length;
+  if (chars > MAX_SEARCH_TEXT) throw new InputError(`${key} must be at most ${MAX_SEARCH_TEXT} characters`);
+  return v.trim() ? v : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // IMAP helpers
 // ---------------------------------------------------------------------------
@@ -353,15 +379,27 @@ function displayAddresses(value) {
   return Array.isArray(value) ? formatAddresses(value) : value;
 }
 
-function summarize(msg) {
+/** Whether a flag list (imapflow's Set, or an array) has `flag`; IMAP flags are case-insensitive. */
+const hasFlag = (flags, flag) => [...(flags || [])].some((f) => String(f).toLowerCase() === flag.toLowerCase());
+
+/**
+ * One listed message. seen and flagged come from the flags; has_attachments from the attachment rule (messageParts),
+ * when the body structure was fetched; preview only when previews were fetched; folder only for an all-folder search.
+ */
+function summarize(msg, { folder, preview } = {}) {
   const e = msg.envelope || {};
   return {
     uid: msg.uid,
+    ...(folder !== undefined ? { folder } : {}),
     date: isoDate(e.date),
     from: formatAddresses(e.from),
     to: formatAddresses(e.to),
     subject: e.subject,
     flags: msg.flags ? [...msg.flags] : [],
+    seen: hasFlag(msg.flags, '\\Seen'),
+    flagged: hasFlag(msg.flags, '\\Flagged'),
+    ...(msg.bodyStructure ? { has_attachments: hasAttachments(messageParts(msg.bodyStructure)) } : {}),
+    ...(preview !== undefined ? { preview } : {}),
   };
 }
 
@@ -372,18 +410,377 @@ async function searchUids(client, query, folder) {
   return uids;
 }
 
+// ---------------------------------------------------------------------------
+// Attachments and previews (from BODYSTRUCTURE)
+// ---------------------------------------------------------------------------
+
+/** A preview's length, in Unicode code points. */
+const PREVIEW_CHARS = 160;
+/** The most bytes of a message's body text fetched for its preview. */
+const PREVIEW_BYTES = 4096;
+/** The most messages has_attachment checks in one search_emails call (config.attachmentScanLimit lowers it in tests). */
+const ATTACHMENT_SCAN_LIMIT = 2000;
+/** Messages whose structure is fetched in one batch of the has_attachment scan. */
+const SCAN_BATCH = 100;
+/** The most folders an all_folders search searches. */
+const MAX_SEARCH_FOLDERS = 100;
+/** A MIME part number as imapflow numbers the BODYSTRUCTURE: "1", "1.2", ... */
+const PART_NUMBER = /^[1-9]\d*(\.[1-9]\d*)*$/;
+
 /**
- * Return the `limit` most recently received messages matching `query` (highest UIDs, which follow
- * arrival order), newest first, fetching only those.
+ * The attachment rule, in one place: listing (has_attachments), get_email's attachment list and, later,
+ * download_attachment use it. `structure` is imapflow's parsed BODYSTRUCTURE.
+ *
+ * The leaves (non-multipart parts; a message/rfc822 part is one leaf, a forwarded message is one attachment) are
+ * walked depth first. The body text is the first text/plain leaf and the first text/html leaf that has neither
+ * Content-Disposition: attachment nor a filename (disposition filename, or Content-Type name). Every other leaf is an
+ * attachment, except an image with a Content-ID inside multipart/related that is not marked attachment: that one is
+ * embedded (shown in the HTML, not an attachment). This is the spec's rule: a leaf that isn't body text is an
+ * attachment because it is marked attachment, or has a filename and is not embedded, or is not text, or is a text
+ * part other than the first text/plain or text/html body part.
+ *
+ * Returns { text, html, attachments }. text and html are the body leaves ({ part, type, encoding, charset }) or null.
+ * attachments lists every other leaf in walk order, embedded images included: { index (0-based, the same for the same
+ * message every time), part, filename, content_type, size (bytes as stored, transfer-encoded), encoding, disposition,
+ * embedded (true only for an embedded image) }. Filenames and types are the sender's text: data, never a path.
  */
-async function listMessages(client, folder, query, limit) {
+export function messageParts(structure) {
+  const out = { text: null, html: null, attachments: [] };
+  const walk = (node, inRelated) => {
+    if (!node || typeof node !== 'object') return;
+    const type = String(node.type || 'text/plain').toLowerCase();
+    if (type.startsWith('multipart/')) {
+      for (const child of node.childNodes || []) walk(child, inRelated || type === 'multipart/related');
+      return;
+    }
+    // A single-part message has no part number in imapflow's structure; IMAP numbers its body 1.
+    const part = node.part || '1';
+    const disposition = node.disposition ? String(node.disposition).toLowerCase() : undefined;
+    const filename = node.dispositionParameters?.filename || node.parameters?.name || undefined;
+    const encoding = node.encoding ? String(node.encoding).toLowerCase() : undefined;
+    if (disposition !== 'attachment' && !filename) {
+      const slot = type === 'text/plain' ? 'text' : type === 'text/html' ? 'html' : null;
+      if (slot && !out[slot]) {
+        out[slot] = { part, type, encoding, charset: node.parameters?.charset };
+        return;
+      }
+    }
+    const embedded = disposition !== 'attachment' && inRelated && type.startsWith('image/') && Boolean(node.id);
+    out.attachments.push({
+      index: out.attachments.length,
+      part,
+      filename,
+      content_type: type,
+      size: node.size,
+      encoding,
+      disposition,
+      embedded,
+    });
+  };
+  walk(structure, false);
+  return out;
+}
+
+/** Whether a message has an attachment by the rule above (embedded images don't count). */
+const hasAttachments = (parts) => parts.attachments.some((a) => !a.embedded);
+
+/** About how many bytes a stored part decodes to: base64 (76-character lines) shrinks by a quarter, less line breaks. */
+const decodedSize = (a) =>
+  a.encoding === 'base64' && Number.isFinite(a.size) ? Math.floor(((a.size - 2 * Math.floor(a.size / 78)) * 3) / 4) : a.size;
+
+/**
+ * get_email's attachment list: messageParts' attachments, with the decoded size mailparser measured for the same part
+ * (same part number and filename) or, failing that, decodedSize's estimate. Without a body structure (a server that
+ * didn't give one, or one imapflow couldn't parse) the list is mailparser's, as in 2.0, without index or embedded:
+ * an empty list would say the message has no attachments.
+ */
+function attachmentList(structure, parsedAttachments) {
+  if (!structure) {
+    return (parsedAttachments || []).map((a) => ({
+      filename: a.filename,
+      content_type: a.contentType,
+      size: a.size,
+      disposition: a.contentDisposition,
+    }));
+  }
+  return messageParts(structure).attachments.map((a) => {
+    const same = (parsedAttachments || []).find((p) => p.partId === a.part && (p.filename || undefined) === a.filename);
+    return {
+      index: a.index,
+      filename: a.filename,
+      content_type: a.content_type,
+      size: same ? same.size : decodedSize(a),
+      disposition: a.disposition,
+      ...(a.embedded ? { embedded: true } : {}),
+    };
+  });
+}
+
+/** Quoted-printable bytes decoded; an escape cut off by the end of a partial fetch is dropped. */
+function decodeQuotedPrintable(buf) {
+  const s = buf
+    .toString('latin1')
+    .replace(/=\r?\n/g, '')
+    .replace(/=(\r|[0-9A-Fa-f])?$/, '');
+  return Buffer.from(s.replace(/=([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))), 'latin1');
+}
+
+/** Base64 decoded; a group of four cut off by the end of a partial fetch is dropped. */
+function decodeBase64(buf) {
+  const s = buf.toString('latin1').replace(/[^A-Za-z0-9+/=]/g, '');
+  return Buffer.from(s.slice(0, s.length - (s.length % 4)), 'base64');
+}
+
+/**
+ * Bytes as text in the part's charset (UTF-8 when it names none, or one Node doesn't know). A character cut off by the
+ * end of a partial fetch is left out (stream mode), not shown as a replacement character.
+ */
+function decodeCharset(bytes, charset) {
+  let decoder;
+  try {
+    decoder = new TextDecoder(String(charset || 'utf-8').trim() || 'utf-8');
+  } catch {
+    decoder = new TextDecoder('utf-8');
+  }
+  return decoder.decode(bytes, { stream: true });
+}
+
+const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+/** A character reference's text; an unknown name is left as written, an invalid code point dropped. */
+function entityText(match, name) {
+  if (name[0] !== '#') return NAMED_ENTITIES[name.toLowerCase()] ?? match;
+  const code = name[1] === 'x' || name[1] === 'X' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+  return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : '';
+}
+
+/**
+ * The text of (possibly cut-off) HTML, for a preview: comments, head, script and style removed with their content, every
+ * tag (and a tag cut off at the end) replaced by a space, character references decoded. Never rendered or parsed further.
+ */
+function htmlText(html) {
+  return html
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+    .replace(/<(head|script|style|title)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
+    .replace(/<[^>]*(?:>|$)/g, ' ')
+    .replace(/&(#[xX][0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, entityText);
+}
+
+/**
+ * A preview from the first bytes of a body part: transfer encoding and charset decoded, HTML reduced to its text,
+ * control characters and whitespace collapsed to single spaces, bidi and zero-width characters dropped, then at most
+ * PREVIEW_CHARS code points.
+ */
+export function previewText(buf, body) {
+  const bytes =
+    body.encoding === 'base64' ? decodeBase64(buf) : body.encoding === 'quoted-printable' ? decodeQuotedPrintable(buf) : buf;
+  let text = decodeCharset(bytes, body.charset);
+  if (body.type === 'text/html') text = htmlText(text);
+  // Bidi controls and zero-width characters, which can hide or reorder text, are dropped.
+  text = text
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '')
+    .replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ')
+    .trim();
+  const end = codePointCut(text, PREVIEW_CHARS);
+  return end === -1 ? text : text.slice(0, end);
+}
+
+/**
+ * Previews for fetched messages (each with its bodyStructure) in the open folder: a map of UID to preview. The body
+ * text (text/plain, else text/html) is fetched as BODY.PEEK[part]<0.4096>, so nothing is marked read and at most
+ * PREVIEW_BYTES are read per message; one FETCH per distinct part number. A message without body text gets "".
+ */
+async function fetchPreviews(client, msgs) {
+  const previews = new Map();
+  const byPart = new Map();
+  for (const m of msgs) {
+    const parts = messageParts(m.bodyStructure);
+    const body = parts.text || parts.html;
+    if (!body || !PART_NUMBER.test(body.part)) {
+      previews.set(m.uid, '');
+      continue;
+    }
+    if (!byPart.has(body.part)) byPart.set(body.part, new Map());
+    byPart.get(body.part).set(m.uid, body);
+  }
+  for (const [part, bodies] of byPart) {
+    const rows = await client.fetchAll(
+      [...bodies.keys()].join(','),
+      { uid: true, bodyParts: [{ key: part, maxLength: PREVIEW_BYTES }] },
+      { uid: true }
+    );
+    for (const row of rows) {
+      const body = bodies.get(row.uid);
+      const buf = row.bodyParts ? [...row.bodyParts.values()][0] : undefined;
+      if (body) previews.set(row.uid, buf ? previewText(buf, body) : '');
+    }
+    for (const uid of bodies.keys()) if (!previews.has(uid)) previews.set(uid, '');
+  }
+  return previews;
+}
+
+// ---------------------------------------------------------------------------
+// Listing and search
+// ---------------------------------------------------------------------------
+
+/** What a listing fetches per message: the summary's fields, the structure for has_attachments, the date for merging. */
+const LIST_FETCH = { uid: true, envelope: true, flags: true, bodyStructure: true, internalDate: true };
+
+/**
+ * has_attachment's scan of one folder's matches (`uids`, ascending): newest first, in batches of the body structure,
+ * until `limit` have the wanted answer or the call's budget (`scan.remaining`, shared by every folder) is spent.
+ * Returns the matching UIDs, newest first; scan counts what it checked and notes when the budget stopped it. A message
+ * whose structure the server didn't give can't be judged either way: it is counted in scan.unknown, never as a match
+ * or a non-match.
+ */
+async function scanAttachments(client, uids, limit, scan) {
+  const found = [];
+  let end = uids.length;
+  while (end > 0 && found.length < limit) {
+    if (scan.remaining <= 0) {
+      scan.capped = true;
+      break;
+    }
+    const start = Math.max(0, end - Math.min(SCAN_BATCH, scan.remaining));
+    const batch = uids.slice(start, end);
+    end = start;
+    scan.remaining -= batch.length;
+    scan.scanned += batch.length;
+    const rows = await client.fetchAll(batch.join(','), { uid: true, bodyStructure: true }, { uid: true });
+    rows.sort((a, b) => b.uid - a.uid);
+    for (const row of rows) {
+      if (!row.bodyStructure) scan.unknown++;
+      else if (hasAttachments(messageParts(row.bodyStructure)) === scan.want) found.push(row.uid);
+    }
+  }
+  return found.slice(0, limit);
+}
+
+/**
+ * The `limit` most recently received messages matching `query` in `folder` (highest UIDs, which follow arrival
+ * order), newest first, fetched with LIST_FETCH. The folder is opened read-only. With `scan` (has_attachment), the
+ * matches are checked by structure first. total is the number of SEARCH matches.
+ */
+async function folderMatches(client, folder, query, limit, scan) {
   await client.mailboxOpen(folder, { readOnly: true });
-  const uids = await searchUids(client, query, folder);
-  const wanted = uids.sort((a, b) => a - b).slice(-limit);
-  if (!wanted.length) return { total_matches: 0, messages: [] };
-  const msgs = await client.fetchAll(wanted.join(','), { uid: true, envelope: true, flags: true }, { uid: true });
+  const uids = (await searchUids(client, query, folder)).sort((a, b) => a - b);
+  const wanted = scan ? await scanAttachments(client, uids, limit, scan) : uids.slice(-limit);
+  const msgs = wanted.length ? await client.fetchAll(wanted.join(','), LIST_FETCH, { uid: true }) : [];
   msgs.sort((a, b) => b.uid - a.uid);
-  return { total_matches: uids.length, messages: msgs.map(summarize) };
+  return { total: uids.length, msgs };
+}
+
+/** has_attachment's part of a result: what was checked, and whether the cap stopped it. */
+const scanResult = (scan) => ({
+  scanned: scan.scanned,
+  ...(scan.capped ? { scan_limit_reached: true } : {}),
+  ...(scan.unknown ? { structure_unavailable: scan.unknown } : {}),
+});
+
+/**
+ * One folder's listing, newest first: total_matches (or, with has_attachment, scanned instead, since only the scanned
+ * messages are known), and each message summarized, with its preview unless previews is false.
+ */
+async function listMessages(client, folder, query, limit, { previews = true, scan } = {}) {
+  const { total, msgs } = await folderMatches(client, folder, query, limit, scan);
+  const shown = previews && msgs.length ? await fetchPreviews(client, msgs) : null;
+  return {
+    ...(scan ? scanResult(scan) : { total_matches: total }),
+    messages: msgs.map((m) => summarize(m, { preview: shown ? (shown.get(m.uid) ?? '') : undefined })),
+  };
+}
+
+const arrival = (msg) => {
+  const t = new Date(msg.internalDate ?? msg.envelope?.date ?? 0).getTime();
+  return Number.isNaN(t) ? 0 : t;
+};
+
+/**
+ * The folders an all-folder search covers: every selectable folder except Trash and Junk (by special use, which
+ * imapflow also infers from common names, or IMAP_TRASH_FOLDER), INBOX first, at most MAX_SEARCH_FOLDERS.
+ */
+async function searchableFolders(client, config) {
+  const boxes = (await client.list()).filter(
+    (b) =>
+      !hasFlag(b.flags, '\\Noselect') &&
+      !hasFlag(b.flags, '\\NonExistent') &&
+      b.specialUse !== '\\Trash' &&
+      b.specialUse !== '\\Junk' &&
+      b.path !== config.folders.trash
+  );
+  const isInbox = (b) => String(b.path).toUpperCase() === 'INBOX';
+  const ordered = [...boxes.filter(isInbox), ...boxes.filter((b) => !isInbox(b))].map((b) => b.path);
+  return { folders: ordered.slice(0, MAX_SEARCH_FOLDERS), more: ordered.length > MAX_SEARCH_FOLDERS };
+}
+
+/**
+ * search_emails with all_folders: each folder's newest `limit` matches (opened read-only), merged newest first by
+ * internal date (then folder order, then UID), `limit` of them returned with their folder. A message that is in more
+ * than one folder (Gmail's labels and All Mail) is shown once, from the first folder in that order, by Message-ID.
+ * A folder that can't be opened or searched is listed in folders_failed, never shown as "no matches"; a lost
+ * connection still fails the call. Previews are fetched only for the messages returned. total_matches adds up each
+ * folder's matches, so a message in several folders counts once in each; duplicates_skipped counts the copies left out
+ * of the list. With has_attachment the scan budget is spent folder by folder in that order; the folders it never
+ * reached are listed in folders_not_scanned, not folders_searched.
+ */
+async function searchAllFolders(client, config, query, limit, { previews = true, scan } = {}) {
+  const { folders, more } = await searchableFolders(client, config);
+  const candidates = [];
+  const searched = [];
+  const failed = [];
+  const notScanned = [];
+  let total = 0;
+  for (const [order, folder] of folders.entries()) {
+    if (scan && scan.remaining <= 0) {
+      scan.capped = true;
+      notScanned.push(folder);
+      continue;
+    }
+    let found;
+    try {
+      found = await folderMatches(client, folder, query, limit, scan);
+    } catch (err) {
+      if (!client.usable) throw err;
+      failed.push({ folder, error: err?.message || String(err) });
+      continue;
+    }
+    searched.push(folder);
+    total += found.total;
+    for (const msg of found.msgs) candidates.push({ folder, order, msg });
+  }
+  candidates.sort((a, b) => arrival(b.msg) - arrival(a.msg) || a.order - b.order || b.msg.uid - a.msg.uid);
+  const seenIds = new Set();
+  const chosen = [];
+  let duplicates = 0;
+  for (const c of candidates) {
+    if (chosen.length >= limit) break;
+    const id = c.msg.envelope?.messageId ? String(c.msg.envelope.messageId).trim() : '';
+    if (id && seenIds.has(id)) {
+      duplicates++;
+      continue;
+    }
+    if (id) seenIds.add(id);
+    chosen.push(c);
+  }
+  const shown = new Map();
+  if (previews) {
+    for (const folder of new Set(chosen.map((c) => c.folder))) {
+      const msgs = chosen.filter((c) => c.folder === folder).map((c) => c.msg);
+      await client.mailboxOpen(folder, { readOnly: true });
+      shown.set(folder, await fetchPreviews(client, msgs));
+    }
+  }
+  return {
+    folders_searched: searched,
+    ...(more ? { folder_limit_reached: true } : {}),
+    ...(failed.length ? { folders_failed: failed } : {}),
+    ...(notScanned.length ? { folders_not_scanned: notScanned } : {}),
+    ...(scan ? scanResult(scan) : { total_matches: total }),
+    ...(duplicates ? { duplicates_skipped: duplicates } : {}),
+    messages: chosen.map((c) =>
+      summarize(c.msg, { folder: c.folder, preview: previews ? (shown.get(c.folder)?.get(c.msg.uid) ?? '') : undefined })
+    ),
+  };
 }
 
 /** A window of `text` from `offset`, at most `max` characters. */
@@ -406,9 +803,11 @@ function addWindow(out, key, w, offset) {
   if (offset > 0 && offset >= w.total) out[`${key}_past_end`] = true;
 }
 
-async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0, htmlOffset = 0 }) {
+async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0, htmlOffset = 0, structure = true }) {
   await client.mailboxOpen(folder, { readOnly: true });
-  const msg = await client.fetchOne(String(uid), { uid: true, source: true, flags: true }, { uid: true });
+  // The body structure is for the attachment list; a caller that doesn't show it (update_draft) passes structure: false.
+  const query = { uid: true, source: true, flags: true, ...(structure ? { bodyStructure: true } : {}) };
+  const msg = await client.fetchOne(String(uid), query, { uid: true });
   if (!msg || !msg.source) return null;
   const parsed = await simpleParser(msg.source);
   const out = {
@@ -431,12 +830,8 @@ async function readMessage(client, folder, uid, { maxChars, includeHtml, offset 
   } else if (parsed.html) {
     out.has_html = true;
   }
-  out.attachments = (parsed.attachments || []).map((a) => ({
-    filename: a.filename,
-    content_type: a.contentType,
-    size: a.size,
-    disposition: a.contentDisposition,
-  }));
+  // The attachment rule (messageParts), so listing's has_attachments and this list agree; embedded images are marked.
+  out.attachments = attachmentList(msg.bodyStructure, parsed.attachments);
   out._raw = parsed; // internal use only; stripped before returning to the client
   return out;
 }
@@ -955,6 +1350,17 @@ const folderProp = (description = 'Folder path as shown by list_folders (default
   description,
 });
 const limitProp = { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `Maximum results (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT})` };
+const previewsProp = {
+  previews: {
+    type: 'boolean',
+    description: `Include each message's preview (default true); false leaves it out and reads no message content`,
+  },
+};
+/** What each listed message carries, for the listing tools' descriptions. */
+const LISTED =
+  ' Each message has seen, flagged, has_attachments (attachments that are not embedded images; left out when the ' +
+  'server gives no message structure) and preview: up to ' +
+  `${PREVIEW_CHARS} characters of its text (HTML reduced to text), read without marking it read.`;
 const windowProps = (config) => ({
   max_chars: {
     type: 'integer',
@@ -1021,7 +1427,7 @@ export function toolDefinitions(config) {
     {
       name: 'list_emails',
       description: 'List the most recently received emails in a folder. Filters combine.' +
-        ' Newest first by arrival (server UID order), not by the Date header.',
+        ' Newest first by arrival (server UID order), not by the Date header.' + LISTED + UNTRUSTED,
       inputSchema: {
         type: 'object',
         properties: {
@@ -1030,6 +1436,7 @@ export function toolDefinitions(config) {
           unseen_only: { type: 'boolean', description: 'Only unread emails' },
           since_date: { type: 'string', description: 'Only emails on or after this date (YYYY-MM-DD)' },
           before_date: { type: 'string', description: 'Only emails before this date (YYYY-MM-DD)' },
+          ...previewsProp,
         },
       },
       annotations: { readOnlyHint: true },
@@ -1037,7 +1444,8 @@ export function toolDefinitions(config) {
     {
       name: 'get_email',
       description:
-        'Read one email by UID: headers, plain text and attachment names. Long bodies come in windows of max_chars: ' +
+        'Read one email by UID: headers, plain text and attachments (index, filename, type, size; embedded: true for an ' +
+        'image shown inside the HTML rather than attached). Long bodies come in windows of max_chars: ' +
         'when text_truncated is true, call again with offset = text_next_offset. With include_html the HTML is ' +
         'windowed separately (html_offset = html_next_offset), so a call returns up to max_chars of each. ' +
         'text_past_end (or html_past_end) means the offset was at or past the end: the body is text_total_chars long. ' +
@@ -1056,35 +1464,59 @@ export function toolDefinitions(config) {
     },
     {
       name: 'search_emails',
-      description: 'Search a folder. All given criteria must match.' +
-        ' Newest first by arrival (server UID order), not by the Date header.',
+      description: 'Search a folder, or every folder. All given criteria must match.' +
+        ' Newest first by arrival (server UID order), not by the Date header.' + LISTED +
+        ` has_attachment can't be searched for on the server: the newest matches are checked ${SCAN_BATCH} at a time, ` +
+        `at most ${ATTACHMENT_SCAN_LIMIT.toLocaleString('en-US')} per call; the result then gives scanned instead of ` +
+        'total_matches, scan_limit_reached: true when the cap stopped the check before limit were found, and ' +
+        'structure_unavailable the number of scanned messages the server gave no structure for (neither listed nor ' +
+        'ruled out).' +
+        ` all_folders searches every selectable folder except Trash and Junk (at most ${MAX_SEARCH_FOLDERS}): ` +
+        'each message has its folder, the merged list is newest first by received date and limit applies to it, ' +
+        'folders_searched lists the folders, folders_failed any that could not be searched, folder_limit_reached: ' +
+        'true says there were more folders, and a message in more than one folder (same Message-ID) is listed once ' +
+        '(duplicates_skipped counts the copies left out; total_matches counts a match in each folder). With ' +
+        'has_attachment the scan cap is spent folder by folder, INBOX first: folders_not_scanned lists the folders ' +
+        'it never reached.' + UNTRUSTED,
       inputSchema: {
         type: 'object',
         properties: {
-          folder: folderProp('Folder to search (default: INBOX)'),
-          subject: { type: 'string', description: 'Text in the subject' },
-          from: { type: 'string', description: 'Text in the sender' },
-          to: { type: 'string', description: 'Text in the recipients' },
-          body: { type: 'string', description: 'Text in the body' },
+          folder: folderProp('Folder to search (default: INBOX; ignored with all_folders)'),
+          subject: { type: 'string', maxLength: MAX_SEARCH_TEXT, description: 'Text in the subject' },
+          from: { type: 'string', maxLength: MAX_SEARCH_TEXT, description: 'Text in the sender' },
+          to: { type: 'string', maxLength: MAX_SEARCH_TEXT, description: 'Text in the recipients' },
+          body: { type: 'string', maxLength: MAX_SEARCH_TEXT, description: 'Text in the body' },
+          text: { type: 'string', maxLength: MAX_SEARCH_TEXT, description: 'Text anywhere in the headers or body' },
           since_date: { type: 'string', description: 'On or after this date (YYYY-MM-DD)' },
           before_date: { type: 'string', description: 'Before this date (YYYY-MM-DD)' },
           unseen_only: { type: 'boolean', description: 'Only unread emails' },
+          flagged: { type: 'boolean', description: 'true = only flagged (starred) emails, false = only unflagged' },
+          has_attachment: {
+            type: 'boolean',
+            description: 'true = only emails with an attachment (embedded images don\'t count), false = only without',
+          },
+          all_folders: {
+            type: 'boolean',
+            description: `Search every selectable folder except Trash and Junk, at most ${MAX_SEARCH_FOLDERS} (default false)`,
+          },
           limit: limitProp,
+          ...previewsProp,
         },
       },
       annotations: { readOnlyHint: true },
     },
     {
       name: 'list_drafts',
-      description: 'List drafts, most recently saved first.',
-      inputSchema: { type: 'object', properties: { limit: limitProp } },
+      description: 'List drafts, most recently saved first.' + LISTED + UNTRUSTED,
+      inputSchema: { type: 'object', properties: { limit: limitProp, ...previewsProp } },
       annotations: { readOnlyHint: true },
     },
     {
       name: 'get_draft',
       description:
         'Read one draft by UID, including its HTML body. Long bodies come in windows, as in get_email ' +
-        '(offset for the text, html_offset for the HTML; *_past_end means the offset was at or past the end).',
+        '(offset for the text, html_offset for the HTML; *_past_end means the offset was at or past the end). ' +
+        'Attachments are listed as in get_email (index; embedded: true for an image shown inside the HTML).',
       inputSchema: {
         type: 'object',
         properties: { uid: uidProp('Draft UID (from list_drafts)'), ...windowProps(config) },
@@ -1259,7 +1691,8 @@ export const handlers = {
     if (since) query.since = since;
     if (before) query.before = before;
     if (!Object.keys(query).length) query.all = true;
-    return withImap(config, (client) => listMessages(client, folder, query, limit));
+    const previews = optionalBool(args, 'previews') !== false;
+    return withImap(config, async (client) => ({ folder, ...(await listMessages(client, folder, query, limit, { previews })) }));
   },
 
   async get_email(config, args) {
@@ -1274,26 +1707,43 @@ export const handlers = {
   },
 
   async search_emails(config, args) {
-    const folder = parseFolder(args.folder, 'INBOX');
+    const allFolders = optionalBool(args, 'all_folders') === true;
+    // With all_folders the folder argument is ignored, as the schema says.
+    const folder = allFolders ? undefined : parseFolder(args.folder, 'INBOX');
     const limit = parseLimit(args.limit);
+    // Every criterion is a validated value in imapflow's search object; nothing is spliced into the command.
     const query = {};
-    for (const key of ['subject', 'from', 'to', 'body']) {
-      if (typeof args[key] === 'string' && args[key].trim()) query[key] = args[key];
+    for (const key of ['subject', 'from', 'to', 'body', 'text']) {
+      const value = searchText(args, key);
+      if (value !== undefined) query[key] = value;
     }
     const since = parseDate(args.since_date, 'since_date');
     const before = parseDate(args.before_date, 'before_date');
     if (since) query.since = since;
     if (before) query.before = before;
     if (args.unseen_only) query.seen = false;
+    const flagged = optionalBool(args, 'flagged');
+    if (flagged !== undefined) query.flagged = flagged;
     if (!Object.keys(query).length) query.all = true;
-    return withImap(config, (client) => listMessages(client, folder, query, limit));
+    const hasAttachment = optionalBool(args, 'has_attachment');
+    const previews = optionalBool(args, 'previews') !== false;
+    const scan =
+      hasAttachment === undefined
+        ? undefined
+        : { want: hasAttachment, remaining: config.attachmentScanLimit ?? ATTACHMENT_SCAN_LIMIT, scanned: 0, capped: false, unknown: 0 };
+    return withImap(config, (client) =>
+      allFolders
+        ? searchAllFolders(client, config, query, limit, { previews, scan })
+        : listMessages(client, folder, query, limit, { previews, scan }).then((res) => ({ folder, ...res }))
+    );
   },
 
   async list_drafts(config, args) {
     const limit = parseLimit(args.limit);
+    const previews = optionalBool(args, 'previews') !== false;
     return withImap(config, async (client) => {
       const folder = await requireSpecialFolder(client, config, 'drafts');
-      return { folder, ...(await listMessages(client, folder, { all: true }, limit)) };
+      return { folder, ...(await listMessages(client, folder, { all: true }, limit, { previews })) };
     });
   },
 
@@ -1334,7 +1784,7 @@ export const handlers = {
     const signature = signatureOption(args) && (newBody || newHtml) ? composeSignature(config) : null;
     return withImap(config, async (client) => {
       const folder = await requireSpecialFolder(client, config, 'drafts');
-      const old = await readMessage(client, folder, uid, { maxChars: Infinity, includeHtml: true });
+      const old = await readMessage(client, folder, uid, { maxChars: Infinity, includeHtml: true, structure: false });
       if (!old) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
       const p = old._raw;
       const pick = (key, current) => (optionalString(args, key) !== undefined ? args[key] : current);
