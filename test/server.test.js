@@ -1319,6 +1319,196 @@ for (const layout of Object.keys(LAYOUTS)) {
       assert.ok((await inspect(port, archive)).every((msg) => !msg.flags.includes('\\Seen')), 'nothing marked read');
     });
   });
+
+  describe(`${layout} layout: bulk mark and move (B7)`, () => {
+    const L = LAYOUTS[layout];
+    let imap;
+    let port;
+    let mcp;
+    // Every mutating command the server receives, as sent: proves each names one UID
+    const mutations = [];
+    // Every SEARCH the server receives: the bulk form's existence check is one command for the whole list
+    const searches = [];
+    const record = (commands, into) => (server) => {
+      for (const command of commands) {
+        const original = server.getCommandHandler(command);
+        if (!original) continue;
+        server.setCommandHandler(command, (connection, parsed, data, callback) => {
+          into.push(String(data));
+          return original(connection, parsed, data, callback);
+        });
+      }
+    };
+    const recordMutations = record(['UID STORE', 'UID MOVE', 'UID COPY', 'UID EXPUNGE', 'STORE', 'MOVE', 'COPY', 'EXPUNGE'], mutations);
+    const recordSearches = record(['UID SEARCH', 'SEARCH'], searches);
+    before(async () => {
+      imap = await startImap(layout, [recordMutations, recordSearches]);
+      port = imap.address().port;
+      mcp = await connectMcp(envFor(port));
+    });
+    after(async () => {
+      await mcp.close();
+      await new Promise((resolve) => imap.close(resolve));
+    });
+    const flagsOf = async (folder) => Object.fromEntries((await inspect(port, folder)).map((m) => [m.uid, m.flags.sort()]));
+    /** Each mutating command recorded since `from` names exactly one UID, and that UID is in `allowed`. */
+    const assertOneUidEach = (from, allowed) => {
+      const sent = mutations.slice(from);
+      assert.ok(sent.length, 'some command was recorded');
+      for (const line of sent) {
+        // The tools always send the UID form ({ uid: true }); a bare STORE/MOVE/COPY/EXPUNGE is a failure here
+        const m = /^\S+ UID (?:STORE|MOVE|COPY|EXPUNGE) (\S+)/i.exec(line);
+        assert.ok(m, `recognised: ${line}`);
+        assert.match(m[1], /^\d+$/, `one UID, no set or range: ${line}`);
+        assert.ok(allowed.includes(Number(m[1])), `UID ${m[1]} was listed: ${line}`);
+      }
+    };
+
+    it('marks 5 listed UIDs in one call: 2 missing are not_found, the rest updated, neighbours untouched', async () => {
+      const before = await flagsOf('INBOX');
+      const from = mutations.length;
+      const res = await call(mcp, 'mark_email', { uids: [3, 998, 5, 7, 999], seen: true, flagged: true });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual(res, {
+        updated: [3, 5, 7],
+        not_found: [998, 999],
+        folder: 'INBOX',
+        flags_added: ['\\Seen', '\\Flagged'],
+        flags_removed: [],
+      });
+      const after = await flagsOf('INBOX');
+      for (const uid of [3, 5, 7]) assert.deepEqual(after[uid], ['\\Flagged', '\\Seen'], `UID ${uid}`);
+      for (const uid of Object.keys(before).filter((u) => ![3, 5, 7].includes(Number(u)))) {
+        assert.deepEqual(after[uid], before[uid], `UID ${uid} keeps its flags`);
+      }
+      assertOneUidEach(from, [3, 5, 7]);
+      const cleared = await call(mcp, 'mark_email', { uids: [3, 5], seen: false, flagged: false });
+      assert.deepEqual([cleared.updated, cleared.flags_added, cleared.flags_removed], [[3, 5], [], ['\\Seen', '\\Flagged']]);
+      const again = await flagsOf('INBOX');
+      assert.deepEqual([again[3], again[5], again[7]], [[], [], ['\\Flagged', '\\Seen']]);
+    });
+
+    it('duplicates collapse, in the order first given', async () => {
+      const from = mutations.length;
+      const res = await call(mcp, 'mark_email', { uids: [10, '9', 10, 9, ' 10 '], flagged: true });
+      assert.deepEqual([res.updated, res.not_found], [[10, 9], []]);
+      assert.equal(mutations.length - from, 2, 'one STORE per message');
+      assertOneUidEach(from, [9, 10]);
+    });
+
+    it('validates uid/uids and every entry before touching anything', async () => {
+      const before = await flagsOf('INBOX');
+      const from = mutations.length;
+      const many = Array.from({ length: 201 }, (_, i) => i + 1);
+      // Strings, 0 and lists over 200 break the schema (items: integer, minimum: 1; maxItems: 200): only a client that
+      // skips schema validation, like this one, sends them, and the server must still refuse them
+      const cases = [
+        [{ uid: 3, uids: [5] }, /Give uid or uids, not both/],
+        [{}, /Give uid \(one message\) or uids/],
+        [{ uids: many }, /uids must have 1 to 200 entries \(got 201\)/],
+        // counted as given: 201 entries are refused even though they are 200 UIDs once the duplicate is dropped
+        [{ uids: [...many.slice(0, 200), 1] }, /uids must have 1 to 200 entries \(got 201\)/],
+        [{ uids: [] }, /uids must have 1 to 200 entries \(got 0\)/],
+        [{ uids: '1:*' }, /uids must be a list of UIDs/],
+        [{ uids: [3, '1:*'] }, /uids\[1\] must be a single positive integer UID \(got "1:\*"\)/],
+        [{ uids: [3, 5, '1,2'] }, /uids\[2\] must be a single positive integer UID/],
+        [{ uids: ['*'] }, /uids\[0\] must be a single positive integer UID/],
+        [{ uids: [3, 0] }, /uids\[1\] must be a single positive integer UID/],
+        [{ uids: [998, 999] }, /None of the listed UIDs is in "INBOX" \(998, 999\)/],
+      ];
+      for (const [args, error] of cases) {
+        assert.match((await call(mcp, 'mark_email', { ...args, seen: true })).error ?? '', error, `mark_email ${JSON.stringify(args).slice(0, 60)}`);
+        assert.match(
+          (await call(mcp, 'move_email', { ...args, target_folder: L.archive })).error ?? '',
+          error,
+          `move_email ${JSON.stringify(args).slice(0, 60)}`
+        );
+      }
+      assert.equal(mutations.length, from, 'no STORE, MOVE, COPY or EXPUNGE was sent');
+      assert.deepEqual(await flagsOf('INBOX'), before, 'nothing changed');
+      const searchesFrom = searches.length;
+      const ok200 = await call(mcp, 'mark_email', { uids: [...many.slice(0, 199), 3], seen: true });
+      assert.ok(!ok200.error, ok200.error);
+      assert.equal(searches.length - searchesFrom, 1, 'one UID SEARCH checks all 200');
+      assert.deepEqual(ok200.not_found, many.slice(31, 199), '200 entries are allowed; UIDs 32 to 199 are missing');
+    });
+
+    it('moves 5 listed UIDs; the target holds them and nothing else moved', async () => {
+      const inboxBefore = await inspect(port, 'INBOX');
+      const from = mutations.length;
+      const res = await call(mcp, 'move_email', { uids: [13, 15, 17, 19, 21], target_folder: L.archive });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.moved, res.not_found, res.partial, res.failed], [[13, 15, 17, 19, 21], [], undefined, undefined]);
+      assert.deepEqual([res.from, res.to], ['INBOX', L.archive]);
+      const archive = await inspect(port, L.archive);
+      assert.deepEqual(
+        archive.map((m) => m.parsed.subject).sort(),
+        ['Message 13', 'Message 15', 'Message 17', 'Message 19', 'Message 21']
+      );
+      const inbox = await inspect(port, 'INBOX');
+      if (layout === 'gmail') {
+        assert.deepEqual(Object.values(res.source_message), Array(5).fill('removed'));
+        assert.deepEqual(Object.keys(res.new_uids).map(Number), [13, 15, 17, 19, 21]);
+        for (const [old, fresh] of Object.entries(res.new_uids)) {
+          assert.equal(archive.find((m) => m.uid === fresh)?.parsed.subject, `Message ${old}`, `new_uids[${old}]`);
+        }
+        assert.equal(inbox.length, inboxBefore.length - 5);
+        assert.ok(!inbox.some((m) => [13, 15, 17, 19, 21].includes(m.uid)));
+      } else {
+        assert.equal(res.new_uids, null, 'no COPYUID without UIDPLUS');
+        assert.deepEqual(Object.keys(res.source_message).map(Number), [13, 15, 17, 19, 21]);
+        for (const message of Object.values(res.source_message)) assert.match(message, /^flagged \\Deleted in the source folder/);
+        assert.equal(inbox.length, inboxBefore.length, 'nothing expunged');
+        for (const uid of [13, 15, 17, 19, 21]) assert.ok(inbox.find((m) => m.uid === uid).flags.includes('\\Deleted'));
+      }
+      for (const m of inbox.filter((msg) => ![13, 15, 17, 19, 21].includes(msg.uid))) {
+        const was = inboxBefore.find((b) => b.uid === m.uid);
+        assert.deepEqual(m.flags.sort(), was.flags.sort(), `UID ${m.uid} keeps its flags`);
+      }
+      assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'the other \\Deleted message survives');
+      assertOneUidEach(from, [13, 15, 17, 19, 21]);
+    });
+
+    it('a bulk move skips UIDs that are not in the folder', async () => {
+      const res = await call(mcp, 'move_email', { uids: [23, 13, 25], target_folder: L.archive });
+      assert.ok(!res.error, res.error);
+      // On gmail 13 is gone; on plain it is still there, flagged \Deleted, and is copied again as one UID would be
+      assert.deepEqual(res.moved, layout === 'gmail' ? [23, 25] : [23, 13, 25]);
+      assert.deepEqual(res.not_found, layout === 'gmail' ? [13] : []);
+    });
+
+    it('the schemas and descriptions state the bulk form; delete_email stays single (D4)', async () => {
+      const { tools } = await mcp.listTools();
+      const tool = (name) => tools.find((t) => t.name === name);
+      for (const name of ['mark_email', 'move_email']) {
+        const { properties, required = [] } = tool(name).inputSchema;
+        assert.deepEqual([properties.uids.type, properties.uids.items, properties.uids.minItems, properties.uids.maxItems], ['array', { type: 'integer', minimum: 1 }, 1, 200], name);
+        assert.ok(!required.includes('uid'), `${name}: uid is optional now`);
+        assert.match(tool(name).description, /one email \(uid\), or many \(uids\)/, name);
+      }
+      assert.deepEqual(tool('move_email').inputSchema.required, ['target_folder']);
+      assert.match(tool('move_email').description, /partial: true there means the UIDs in partial_uids were copied but are still in the source folder: do not retry those/);
+      assert.match(tool('move_email').description, /not_attempted lists the UIDs left untouched because the connection was lost/);
+      assert.match(tool('move_email').description, /"its state is unknown" where the connection was lost during it \(it may have been copied or moved: check both folders before retrying that one\)/);
+      assert.doesNotMatch(tool('move_email').description, /failed gives the reason for each UID the server refused \(nothing changed/);
+      assert.match(tool('mark_email').description, /not_updated \(the server refused a change for those, or the connection was lost during it; the other change may have been made; marking them again is safe\) and not_attempted/);
+      assert.match(tool('mark_email').description, /flags_added and flags_removed are the changes asked for, made on the updated UIDs/);
+      assert.equal(tool('delete_email').inputSchema.properties.uids, undefined);
+      const inboxBefore = await inspect(port, 'INBOX');
+      for (const args of [{ uids: [3] }, { uid: 3, uids: [3, 5] }]) {
+        assert.equal((await call(mcp, 'delete_email', args)).error, 'Error: delete_email deletes one message at a time: give uid, not uids', JSON.stringify(args));
+      }
+      assert.equal((await inspect(port, 'INBOX')).length, inboxBefore.length, 'nothing deleted');
+    });
+
+    it('the single uid form returns what it returned before', async () => {
+      const marked = await call(mcp, 'mark_email', { uid: 27, flagged: true });
+      assert.deepEqual(Object.keys(marked), ['uid', 'folder', 'flags']);
+      const moved = await call(mcp, 'move_email', { uid: 27, target_folder: L.archive });
+      assert.deepEqual(Object.keys(moved), ['moved', 'uid', 'from', 'to', 'new_uid', 'source_message']);
+      assert.equal(moved.moved, true);
+    });
+  });
 }
 
 describe('listing and all_folders on awkward accounts', () => {
@@ -2104,5 +2294,159 @@ describe('servers that refuse part of a move', () => {
       assert.ok(!inbox.find((m) => m.uid === 13).flags.includes('\\Deleted'), 'still there, unflagged');
       assert.ok(inbox.some((m) => m.parsed.subject === 'pending purge'), 'other \\Deleted message survives');
     }, permanent);
+  });
+});
+
+describe('bulk mark and move on servers that refuse or drop part of it (B7)', () => {
+  const withServer = async (layout, plugins, run) => {
+    const server = await startImap(layout, plugins);
+    const port = server.address().port;
+    const mcp = await connectMcp(envFor(port));
+    try {
+      await run(mcp, port);
+    } finally {
+      await mcp.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+  const forUid = (uid, also = /./) => (data) => new RegExp(`^\\S+ UID \\S+ ${uid} `).test(data) && also.test(data);
+  /** A plugin that drops the connection, without answering, when `command` arrives and `when(data)` holds. */
+  const dropOn = (command, when) => (server) => {
+    const original = server.getCommandHandler(command);
+    server.setCommandHandler(command, (connection, parsed, data, callback) => {
+      if (when(String(data))) {
+        connection.socket.destroy();
+        return callback();
+      }
+      return original(connection, parsed, data, callback);
+    });
+  };
+
+  it('a refused \\Deleted flag makes only that UID partial, with "do not retry"', async () => {
+    await withServer('plain', [refuse('UID STORE', forUid(15, /\\Deleted/i))], async (mcp, port) => {
+      const res = await call(mcp, 'move_email', { uids: [13, 15, 17], target_folder: LAYOUTS.plain.archive });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.moved, res.partial, res.partial_uids, res.failed], [[13, 17], true, [15], undefined]);
+      assert.match(res.source_message[15], /^still in the source folder: copied.*\(do not retry\)$/);
+      assert.match(res.source_message[13], /^flagged \\Deleted in the source folder/);
+      const inbox = await inspect(port, 'INBOX');
+      assert.ok(!inbox.find((m) => m.uid === 15).flags.includes('\\Deleted'), 'UID 15 is still there, unflagged');
+      assert.equal((await inspect(port, LAYOUTS.plain.archive)).length, 3, 'all three copied');
+    });
+  });
+
+  it('a refused copy fails only that UID ("nothing changed") and the rest go on', async () => {
+    await withServer('plain', [refuse('UID COPY', forUid(15))], async (mcp, port) => {
+      const res = await call(mcp, 'move_email', { uids: [13, 15, 17], target_folder: LAYOUTS.plain.archive });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.moved, res.partial, res.not_attempted], [[13, 17], undefined, undefined]);
+      assert.deepEqual(Object.keys(res.failed), ['15']);
+      assert.match(res.failed[15], /^Server refused to copy UID 15 to "INBOX\.Archive"; nothing changed$/);
+      assert.equal(res.source_message[15], undefined);
+      assert.ok(!(await inspect(port, 'INBOX')).find((m) => m.uid === 15).flags.includes('\\Deleted'));
+      assert.deepEqual((await inspect(port, LAYOUTS.plain.archive)).map((m) => m.parsed.subject).sort(), ['Message 13', 'Message 17']);
+    });
+  });
+
+  it('a connection lost mid-run stops it: that UID is of unknown state, the rest not_attempted', async () => {
+    const dropOnMove = (server) => {
+      const original = server.getCommandHandler('UID MOVE');
+      server.setCommandHandler('UID MOVE', (connection, parsed, data, callback) => {
+        if (forUid(15)(String(data))) {
+          connection.socket.destroy();
+          return callback();
+        }
+        return original(connection, parsed, data, callback);
+      });
+    };
+    await withServer('gmail', [dropOnMove], async (mcp, port) => {
+      const res = await call(mcp, 'move_email', { uids: [13, 15, 17, 19], target_folder: 'Archive' });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.moved, res.not_attempted], [[13], [17, 19]]);
+      assert.deepEqual(Object.keys(res.failed), ['15']);
+      assert.equal(
+        res.failed[15],
+        'The connection was lost while moving UID 15 to "Archive" (its state is unknown: check both folders before retrying)'
+      );
+      const inbox = await inspect(port, 'INBOX');
+      for (const uid of [15, 17, 19]) assert.ok(inbox.some((m) => m.uid === uid && !m.flags.includes('\\Deleted')), `UID ${uid} untouched`);
+      assert.deepEqual((await inspect(port, 'Archive')).map((m) => m.parsed.subject), ['Message 13']);
+    });
+  });
+
+  it('a connection lost after one UID is done leaves the rest not_attempted, with nothing failed', async () => {
+    // UID 13 is copied, then the connection drops on its \\Deleted flag: 13 is partial, 15 and 17 are never tried
+    await withServer('plain', [dropOn('UID STORE', forUid(13, /\\Deleted/i))], async (mcp, port) => {
+      const res = await call(mcp, 'move_email', { uids: [13, 15, 17], target_folder: LAYOUTS.plain.archive });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.moved, res.partial_uids, res.not_attempted, res.failed], [[], [13], [15, 17], undefined]);
+      assert.match(res.source_message[13], /\(do not retry\)$/);
+      assert.deepEqual((await inspect(port, LAYOUTS.plain.archive)).map((m) => m.parsed.subject), ['Message 13']);
+    });
+  });
+
+  it('a copy that fails because the connection dropped is of unknown state, not "nothing changed"', async () => {
+    await withServer('plain', [dropOn('UID COPY', forUid(15))], async (mcp, port) => {
+      const res = await call(mcp, 'move_email', { uids: [13, 15, 17], target_folder: LAYOUTS.plain.archive });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.moved, res.not_attempted], [[13], [17]]);
+      assert.deepEqual(Object.keys(res.failed), ['15']);
+      assert.equal(
+        res.failed[15],
+        'The connection was lost while moving UID 15 to "INBOX.Archive" (its state is unknown: check both folders before retrying)'
+      );
+      const inbox = await inspect(port, 'INBOX');
+      for (const uid of [15, 17]) assert.ok(!inbox.find((m) => m.uid === uid).flags.includes('\\Deleted'), `UID ${uid} untouched`);
+    });
+  });
+
+  it('a connection lost mid-mark keeps what was marked: that UID not_updated, the rest not_attempted', async () => {
+    await withServer('gmail', [dropOn('UID STORE', forUid(5))], async (mcp, port) => {
+      const res = await call(mcp, 'mark_email', { uids: [3, 5, 7, 9], flagged: true });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.updated, res.not_updated, res.not_attempted, res.not_found], [[3], [5], [7, 9], []]);
+      const inbox = await inspect(port, 'INBOX');
+      assert.deepEqual([3, 5, 7, 9].map((uid) => inbox.find((m) => m.uid === uid).flags.includes('\\Flagged')), [true, false, false, false]);
+    });
+  });
+
+  it('a connection lost on the first of two changes stops the mark: the second one throws, the outcomes are kept', async () => {
+    // The add on 5 gets no answer; the removal then meets a closed connection and throws, inside the same UID
+    await withServer('gmail', [dropOn('UID STORE', forUid(5, /\+FLAGS/i))], async (mcp, port) => {
+      const res = await call(mcp, 'mark_email', { uids: [3, 5, 7], seen: true, flagged: false });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.updated, res.not_updated, res.not_attempted], [[3], [5], [7]]);
+      assert.ok((await inspect(port, 'INBOX')).find((m) => m.uid === 3).flags.includes('\\Seen'), 'UID 3 was marked');
+    });
+  });
+
+  it('a connection lost on the second change of a UID stops the mark there too', async () => {
+    // The add of \\Seen on 5 is made; the connection drops on its \\Flagged removal
+    await withServer('gmail', [dropOn('UID STORE', forUid(5, /-FLAGS/i))], async (mcp) => {
+      const res = await call(mcp, 'mark_email', { uids: [3, 5, 7], seen: true, flagged: false });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.updated, res.not_updated, res.not_attempted], [[3], [5], [7]]);
+    });
+  });
+
+  it('a refused add does not skip the removal: both changes are tried, the UID is not_updated', async () => {
+    await withServer('gmail', [refuse('UID STORE', forUid(5, /\+FLAGS.*\\Seen/i))], async (mcp, port) => {
+      assert.deepEqual((await call(mcp, 'mark_email', { uids: [3, 5, 7], flagged: true })).updated, [3, 5, 7]);
+      const res = await call(mcp, 'mark_email', { uids: [3, 5, 7], seen: true, flagged: false });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.updated, res.not_updated, res.not_attempted], [[3, 7], [5], undefined]);
+      const inbox = await inspect(port, 'INBOX');
+      assert.deepEqual(inbox.find((m) => m.uid === 5).flags.filter((f) => /Seen|Flagged/.test(f)), [], 'UID 5: \\Flagged removed, \\Seen refused');
+    });
+  });
+
+  it('a refused STORE leaves only that UID not_updated', async () => {
+    await withServer('gmail', [refuse('UID STORE', forUid(5))], async (mcp, port) => {
+      const res = await call(mcp, 'mark_email', { uids: [3, 5, 7], flagged: true });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.updated, res.not_updated, res.not_found], [[3, 7], [5], []]);
+      const inbox = await inspect(port, 'INBOX');
+      assert.deepEqual([3, 5, 7].map((uid) => inbox.find((m) => m.uid === uid).flags.includes('\\Flagged')), [true, false, true]);
+    });
   });
 });
