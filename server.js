@@ -1659,8 +1659,10 @@ export function toolDefinitions(config) {
         ` With uids (up to ${MAX_BULK}), each email is moved on its own and the result reports each UID: moved lists ` +
         'the moved ones, not_found those not in the source folder (skipped), and source_message and new_uids are ' +
         'keyed by UID. partial: true there means the UIDs in partial_uids were copied but are still in the source ' +
-        'folder: do not retry those; tell the user. failed gives the reason for each UID the server refused (nothing ' +
-        'changed for it), and not_attempted lists the UIDs left untouched because the connection was lost.',
+        'folder: do not retry those; tell the user. failed gives a reason per UID: "nothing changed" where the server ' +
+        'refused it, or "its state is unknown" where the connection was lost during it (it may have been copied or ' +
+        'moved: check both folders before retrying that one). not_attempted lists the UIDs left untouched because ' +
+        'the connection was lost.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1678,8 +1680,10 @@ export function toolDefinitions(config) {
       description:
         'Mark one email (uid), or many (uids), read/unread and/or flagged/unflagged.' +
         ` With uids (up to ${MAX_BULK}) the result lists updated, not_found (not in the folder, skipped) and, when ` +
-        'any, not_updated (the server refused a change for those; marking them again is safe), with ' +
-        'the flags_added and flags_removed.',
+        'any, not_updated (the server refused a change for those, or the connection was lost during it; the other ' +
+        'change may have been made; marking them again is safe) and not_attempted (the connection was lost before ' +
+        'those; marking them again is safe). flags_added and flags_removed are the changes asked for, made on the ' +
+        'updated UIDs.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1974,17 +1978,33 @@ export const handlers = {
         const { present, notFound } = await partitionExisting(client, uids, folder);
         const updated = [];
         const notUpdated = [];
-        // One message at a time, each a single validated UID: a refusal is known per message
-        for (const one of present) {
-          const done =
-            (!add.length || (await client.messageFlagsAdd(String(one), add, { uid: true }))) &&
-            (!remove.length || (await client.messageFlagsRemove(String(one), remove, { uid: true })));
-          (done ? updated : notUpdated).push(one);
+        let notAttempted = [];
+        // One message at a time, each a single validated UID: a refusal is known per message. Both changes are
+        // tried even when the first is refused, so the other isn't silently skipped. A lost connection (or any
+        // other error) stops the run with what was done so far: the UID in flight is not_updated, the rest
+        // not_attempted.
+        for (const [i, one] of present.entries()) {
+          if (!client.usable) {
+            notAttempted = present.slice(i);
+            break;
+          }
+          let added;
+          let removed;
+          try {
+            added = !add.length || (await client.messageFlagsAdd(String(one), add, { uid: true }));
+            removed = !remove.length || (await client.messageFlagsRemove(String(one), remove, { uid: true }));
+          } catch {
+            notUpdated.push(one);
+            notAttempted = present.slice(i + 1);
+            break;
+          }
+          (added && removed ? updated : notUpdated).push(one);
         }
         return {
           updated,
           not_found: notFound,
           ...(notUpdated.length ? { not_updated: notUpdated } : {}),
+          ...(notAttempted.length ? { not_attempted: notAttempted } : {}),
           folder,
           flags_added: add,
           flags_removed: remove,
@@ -1999,6 +2019,10 @@ export const handlers = {
   },
 
   async delete_email(config, args) {
+    // One message at a time (D4). uids is refused even next to uid, so one deletion is never read as many.
+    if (args.uids !== undefined && args.uids !== null) {
+      throw new InputError('delete_email deletes one message at a time: give uid, not uids');
+    }
     const uid = parseUid(args.uid);
     const folder = parseFolder(args.folder, 'INBOX');
     const permanent = args.permanent === true;

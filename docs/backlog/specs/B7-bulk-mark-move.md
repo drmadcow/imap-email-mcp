@@ -55,3 +55,20 @@ Findings that change the design within the goal (recorded here; the build follow
 README tools table ("one or many").
 
 ## Review
+
+### B7 review (PR #8), step 1
+
+| Finding | Outcome |
+|---|---|
+| F1 bulk `mark_email` had no lost-connection path: a dropped socket threw away the UIDs already marked | Fixed: the loop checks `client.usable` before each UID and catches a throw; the UID in flight goes to `not_updated`, the rest to `not_attempted` (new field, present only when non-empty; marking again is safe). Tests: a drop on UID 5's STORE, and a drop on the second change (`-FLAGS`) of a UID |
+| F2 a refused add skipped the removal for that UID | Fixed: both changes are tried; the UID is `updated` only when both were made, else `not_updated` ("the other change may have been made"). Test: `+FLAGS \Seen` refused on UID 5, its `\Flagged` is still removed |
+| F3 the existence check's command length (200 ten-digit UIDs, about 2.2 KB) | Not changed: wrong as stated. RFC 3501 has no such limit; RFC 7162 §4 (updating RFC 2683) has clients keep command lines to about 8192 octets and servers accept at least 8192. One `UID SEARCH` for the whole list is the design (step 0, finding 1) and is now pinned (C4) |
+| C1 `moveMany`'s loop guard was untested | Fixed: test with the connection dropped on UID 13's `\Deleted` flag (after its copy): 13 partial, 15 and 17 `not_attempted`, no `failed` |
+| C2 the `&& client.usable` half of the refusal check was untested | Fixed: test with the connection dropped on UID 15's COPY: `failed[15]` is "its state is unknown", 17 `not_attempted` |
+| C3 "counted as given" was untested | Fixed: 201 entries with one duplicate are refused ("got 201") |
+| C4 the one existence check was untested | Fixed: the 200-entry call sends exactly one SEARCH (a SEARCH recorder beside the mutation recorder) |
+| C5 `assertOneUidEach`'s optional `UID ` group was dead | Fixed: the pattern requires the UID form, with a comment saying a bare command fails |
+| C6 `delete_email` with `uids` answered about `uid` | Fixed: "delete_email deletes one message at a time: give uid, not uids". Also refused when `uid` is given beside `uids`, so one deletion is never read as many (test: nothing deleted) |
+| C7 `flags_added`/`flags_removed` read as applied to every UID | Fixed: the description and README say they are the changes asked for, made on the `updated` UIDs |
+| C8 schema-bypassing validation cases were not marked | Fixed: a comment names them (strings, 0, over 200) |
+| (reviewer's own) `move_email`'s description and README said `failed` means "nothing changed", while a UID whose connection was lost is in `failed` with "its state is unknown" | Fixed: both say `failed` carries either reason and that a state-unknown UID may have been copied or moved (check both folders before retrying it). Test on the description |
