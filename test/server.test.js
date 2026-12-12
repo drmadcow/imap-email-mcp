@@ -4192,6 +4192,7 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
 
   /** An ID field list as an object, checking each field appears once (the list is pairs, in no set order). */
   const idFields = (list) => {
+    assert.ok(Array.isArray(list) && list.length % 2 === 0, `an ID field list is name/value pairs, got ${JSON.stringify(list)}`);
     const pairs = [];
     for (let i = 0; i < list.length; i += 2) pairs.push([list[i], list[i + 1]]);
     const fields = Object.fromEntries(pairs);
@@ -4199,20 +4200,35 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
     return fields;
   };
 
-  /** Like 163.com: SELECT and EXAMINE are refused on a connection that hasn't sent ID. */
-  const requireId = (command) => (server) => {
-    const original = server.getCommandHandler(command);
-    server.setCommandHandler(command, (connection, parsed, data, callback) => {
-      if (connection.sentId) return original(connection, parsed, data, callback);
-      connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'Unsafe Login. Please contact kefu@188.com for help' }] }, command, parsed, data);
-      return callback();
-    });
+  /**
+   * Like 163.com, which refuses SELECT and EXAMINE: each of `commands` is refused on a connection that hasn't sent ID.
+   * It notes the ID itself (wrapping the server's ID handler, when it has one), so it needs no other plugin.
+   */
+  const requireId = (...commands) => (server) => {
+    const id = server.getCommandHandler('ID');
+    if (id) {
+      server.setCommandHandler('ID', (connection, parsed, data, callback) => {
+        connection.sentId = true;
+        return id(connection, parsed, data, callback);
+      });
+    }
+    for (const command of commands) {
+      const original = server.getCommandHandler(command);
+      assert.equal(typeof original, 'function', `the mock server has a ${command} handler to wrap`);
+      server.setCommandHandler(command, (connection, parsed, data, callback) => {
+        if (connection.sentId) return original(connection, parsed, data, callback);
+        connection.send({ tag: parsed.tag, command: 'NO', attributes: [{ type: 'TEXT', value: 'Unsafe Login. Please contact kefu@188.com for help' }] }, command, parsed, data);
+        return callback();
+      });
+    }
   };
 
   it('a server advertising ID receives exactly the name and the version, before any folder is opened', async () => {
     const { VERSION } = await import('../server.js');
     const ids = [];
-    await withServers(['ID', recordIds(ids), requireId('SELECT'), requireId('EXAMINE')], {}, async (mcp, port) => {
+    // Every command the four tools send that opens or lists anything is refused before ID: LIST (list_folders,
+    // and the Drafts lookup), SELECT and EXAMINE (list_emails, list_drafts), APPEND (create_draft).
+    await withServers(['ID', recordIds(ids), requireId('SELECT', 'EXAMINE', 'LIST', 'APPEND')], {}, async (mcp, port) => {
       const res = await call(mcp, 'list_folders');
       assert.ok(!res.error, res.error);
       const listed = await call(mcp, 'list_emails', { folder: 'INBOX' });
@@ -4226,12 +4242,13 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
 
   it('a server that refuses SELECT before ID refuses a client that sends none', async () => {
     // The fixture above, proven to refuse: without the ID plugin no client sends ID, so SELECT gets NO.
-    const imap = hoodiecrow({ storage: LAYOUTS.gmail.storage(), plugins: [...LAYOUTS.gmail.plugins, requireId('SELECT')] });
+    const imap = hoodiecrow({ storage: LAYOUTS.gmail.storage(), plugins: [...LAYOUTS.gmail.plugins, requireId('SELECT', 'LIST')] });
     await new Promise((resolve) => imap.listen(0, '127.0.0.1', resolve));
     const client = new ImapFlow({ host: '127.0.0.1', port: imap.address().port, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
     try {
       await client.connect();
       await assert.rejects(client.mailboxOpen('INBOX'));
+      await assert.rejects(client.list(), 'LIST is refused too');
     } finally {
       await client.logout().catch(() => {});
       await new Promise((resolve) => imap.close(resolve));
