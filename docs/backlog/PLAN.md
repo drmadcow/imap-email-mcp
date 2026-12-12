@@ -20,7 +20,7 @@ confirmed or approved. Nothing is merged without the owner's say-so.
 | **B5** | Require TLS on STARTTLS connections (SMTP and IMAP) | XS | aylacullen | [B5](specs/B5-require-tls.md) | PR #6 |
 | **B6** | Richer listing and search: previews, flags, attachments, starred, any text, all folders | M | aylacullen | [B6](specs/B6-listing-search.md) | PR #7 |
 | **B7** | Bulk `mark_email` and `move_email` (a list of UIDs) | S | aylacullen | [B7](specs/B7-bulk-mark-move.md) | PR #8 |
-| **B8** | Password from the OS credential store instead of plain-text config | M | aylacullen | [B8](specs/B8-credential-store.md) | To do |
+| **B8** | Password from the OS credential store instead of plain-text config | M | aylacullen | [B8](specs/B8-credential-store.md) | PR #9 |
 | **B9** | Attachment folder and `download_attachment` (received only) | M | JeremyYowell, woshihoujinxin, aylacullen | [B9](specs/B9-attachment-folder-download.md) | To do |
 | **B10** | Attachments on drafts and sends, from the outbox folder only | M | aylacullen, JeremyYowell | [B10](specs/B10-attachments-outbox.md) | To do |
 | **B11** | Provider compatibility: IMAP ID (163.com), Proton Mail Bridge | S | woshihoujinxin, aylacullen | [B11](specs/B11-provider-compat.md) | To do |
