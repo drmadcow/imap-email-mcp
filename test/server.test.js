@@ -2364,7 +2364,10 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
       assert.ok(!res.error, res.error);
       assert.deepEqual([res.moved, res.not_attempted], [[13], [17, 19]]);
       assert.deepEqual(Object.keys(res.failed), ['15']);
-      assert.match(res.failed[15], /its state is unknown: check both folders before retrying/);
+      assert.equal(
+        res.failed[15],
+        'The connection was lost while moving UID 15 to "Archive" (its state is unknown: check both folders before retrying)'
+      );
       const inbox = await inspect(port, 'INBOX');
       for (const uid of [15, 17, 19]) assert.ok(inbox.some((m) => m.uid === uid && !m.flags.includes('\\Deleted')), `UID ${uid} untouched`);
       assert.deepEqual((await inspect(port, 'Archive')).map((m) => m.parsed.subject), ['Message 13']);
@@ -2388,8 +2391,10 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
       assert.ok(!res.error, res.error);
       assert.deepEqual([res.moved, res.not_attempted], [[13], [17]]);
       assert.deepEqual(Object.keys(res.failed), ['15']);
-      assert.match(res.failed[15], /its state is unknown: check both folders before retrying/);
-      assert.doesNotMatch(res.failed[15], /nothing changed$/);
+      assert.equal(
+        res.failed[15],
+        'The connection was lost while moving UID 15 to "INBOX.Archive" (its state is unknown: check both folders before retrying)'
+      );
       const inbox = await inspect(port, 'INBOX');
       for (const uid of [15, 17]) assert.ok(!inbox.find((m) => m.uid === uid).flags.includes('\\Deleted'), `UID ${uid} untouched`);
     });
@@ -2402,6 +2407,16 @@ describe('bulk mark and move on servers that refuse or drop part of it (B7)', ()
       assert.deepEqual([res.updated, res.not_updated, res.not_attempted, res.not_found], [[3], [5], [7, 9], []]);
       const inbox = await inspect(port, 'INBOX');
       assert.deepEqual([3, 5, 7, 9].map((uid) => inbox.find((m) => m.uid === uid).flags.includes('\\Flagged')), [true, false, false, false]);
+    });
+  });
+
+  it('a connection lost on the first of two changes stops the mark: the second one throws, the outcomes are kept', async () => {
+    // The add on 5 gets no answer; the removal then meets a closed connection and throws, inside the same UID
+    await withServer('gmail', [dropOn('UID STORE', forUid(5, /\+FLAGS/i))], async (mcp, port) => {
+      const res = await call(mcp, 'mark_email', { uids: [3, 5, 7], seen: true, flagged: false });
+      assert.ok(!res.error, res.error);
+      assert.deepEqual([res.updated, res.not_updated, res.not_attempted], [[3], [5], [7]]);
+      assert.ok((await inspect(port, 'INBOX')).find((m) => m.uid === 3).flags.includes('\\Seen'), 'UID 3 was marked');
     });
   });
 

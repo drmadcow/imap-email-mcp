@@ -1018,7 +1018,9 @@ async function moveMany(client, uids, source, target) {
         failed[uid] = err.message;
         continue;
       }
-      failed[uid] = `${err.message} (its state is unknown: check both folders before retrying)`;
+      // The state-unknown reason stands alone: a refusal's "nothing changed" is not repeated next to it
+      const why = client.usable ? err.message : `The connection was lost while moving UID ${uid} to "${target}"`;
+      failed[uid] = `${why} (its state is unknown: check both folders before retrying)`;
       notAttempted = present.slice(i + 1);
       break;
     }

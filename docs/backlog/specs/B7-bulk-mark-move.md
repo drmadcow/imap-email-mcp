@@ -72,3 +72,17 @@ README tools table ("one or many").
 | C7 `flags_added`/`flags_removed` read as applied to every UID | Fixed: the description and README say they are the changes asked for, made on the `updated` UIDs |
 | C8 schema-bypassing validation cases were not marked | Fixed: a comment names them (strings, 0, over 200) |
 | (reviewer's own) `move_email`'s description and README said `failed` means "nothing changed", while a UID whose connection was lost is in `failed` with "its state is unknown" | Fixed: both say `failed` carries either reason and that a state-unknown UID may have been copied or moved (check both folders before retrying it). Test on the description |
+
+### B7 review (PR #8), step 2 (fix check 1)
+
+| Finding | Outcome |
+|---|---|
+| N1 a copy whose refusal was read off a lost connection reported "…; nothing changed (its state is unknown: …)" in `failed`, both reasons at once | Fixed: once the connection is gone the reason is "The connection was lost while moving UID n to "folder"" followed by the state-unknown advice; a refusal on a live connection keeps `moveOne`'s "nothing changed" alone. Tests: the copy-drop and MOVE-drop tests assert the whole string |
+| N2 the bulk mark's `catch` was reached by no test (both drop tests went through the guard) | Fixed with a test, not docs: a drop on the first of two changes (`+FLAGS` on UID 5) makes the add a refusal and the removal throw on the closed connection, inside the same UID; the result keeps `updated: [3]`, `not_updated: [5]`, `not_attempted: [7]`, and fails without the catch. So both halves of F1's row are pinned; the catch is reached by a lost connection, which is what `not_attempted`'s wording says |
+
+#### Leftover nits (fix check 1)
+
+- `test/server.test.js`: the MOVE-drop test's inline `dropOnMove` duplicates the `dropOn` helper (`dropOn('UID MOVE', forUid(15))`); `dropOn` doesn't check the handler exists as `refuse` does.
+- `test/server.test.js`: the C1 test ("a connection lost after one UID is done…") asserts `partial_uids` without `res.partial`.
+- `test/server.test.js`: the 200-entry call in the validation test is the only place pinning both the one-SEARCH count and the far end of the batch (noted, no change asked).
+- PR #8's body: the test counts (18 new, 16 fail, 157 pass) and the Results bullets (mark without `not_attempted`, move's `failed` as "nothing changed") predate the review fixes.
