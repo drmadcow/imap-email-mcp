@@ -23,6 +23,8 @@ export const CREDENTIAL_TIMEOUT_MS = 30000;
 export const WINDOWS_NAME_VAR = 'IMAP_EMAIL_MCP_CREDENTIAL_NAME';
 /** The Windows script's exit code when no Generic credential has the name. */
 const WINDOWS_NOT_FOUND_EXIT = 2;
+/** The Windows script's exit code when CredReadW fails for another reason (the Windows error is not shown). */
+const WINDOWS_READ_FAILED_EXIT = 3;
 /** security's exit code for errSecItemNotFound. */
 const MACOS_NOT_FOUND_EXIT = 44;
 
@@ -31,7 +33,7 @@ const HOW_TO_CREATE = 'Create it with save-password.ps1 (Windows) or save-passwo
 /**
  * The Windows reader. It reads the name from $env:IMAP_EMAIL_MCP_CREDENTIAL_NAME, so no value is ever part of the
  * script, and writes the password to stdout as UTF-8 bytes with no newline (the console's code page would garble
- * non-ASCII). Exit 2: no Generic credential has that name.
+ * non-ASCII). Exit 2: no Generic credential has that name; exit 3: CredReadW failed otherwise.
  */
 export const WINDOWS_SCRIPT = `$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -68,7 +70,7 @@ public static class ImapEmailMcpCredRead {
   }
 }
 '@
-$blob = [ImapEmailMcpCredRead]::Read($env:${WINDOWS_NAME_VAR})
+try { $blob = [ImapEmailMcpCredRead]::Read($env:${WINDOWS_NAME_VAR}) } catch { exit ${WINDOWS_READ_FAILED_EXIT} }
 if ($null -eq $blob) { exit ${WINDOWS_NOT_FOUND_EXIT} }
 $bytes = [System.Text.Encoding]::UTF8.GetBytes([System.Text.Encoding]::Unicode.GetString($blob))
 $out = [Console]::OpenStandardOutput()
@@ -124,7 +126,11 @@ export function credentialCommand(name, { platform = process.platform, env = pro
   return { file: 'secret-tool', args: ['lookup', 'service', name], options: base };
 }
 
-/** Exactly one trailing newline (\n or \r\n) dropped: security -w ends its output with one. */
+/**
+ * Exactly one trailing newline (\n or \r\n) dropped. Only for macOS: `security -w` always ends its output with one,
+ * while secret-tool adds one only when writing to a terminal and the Windows script writes none, so there the
+ * output is the password as stored (a stored trailing newline is kept).
+ */
 export function trimOneNewline(text) {
   if (text.endsWith('\r\n')) return text.slice(0, -2);
   if (text.endsWith('\n')) return text.slice(0, -1);
@@ -142,6 +148,7 @@ function failureReason(err, platform) {
   if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'the stored value is too large';
   const exit = err && typeof err.code === 'number' ? err.code : null;
   if (platform === 'win32' && exit === WINDOWS_NOT_FOUND_EXIT) return 'no Generic credential has this name';
+  if (platform === 'win32' && exit === WINDOWS_READ_FAILED_EXIT) return 'Credential Manager refused the read (exit 3)';
   if (platform === 'darwin' && exit === MACOS_NOT_FOUND_EXIT) return 'no Keychain item has this service name';
   if (platform !== 'win32' && platform !== 'darwin' && exit === 1) {
     return 'not found, or the keyring could not be read (exit 1)';
@@ -167,7 +174,8 @@ export function readCredential(name, { platform = process.platform, env = proces
     try {
       execFile(file, args, options, (err, stdout) => {
         if (err) return fail(failureReason(err, platform));
-        const text = trimOneNewline(Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout ?? ''));
+        const out = Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout ?? '');
+        const text = platform === 'darwin' ? trimOneNewline(out) : out;
         if (text === '') return fail('it is empty');
         resolve(text);
       });

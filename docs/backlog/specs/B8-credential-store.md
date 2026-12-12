@@ -72,3 +72,18 @@ README "Keeping your password out of the config" with the scripts; `.env.example
   adapted, so the README credits no one.
 
 ## Review
+
+### B8 review (PR #9), step 2
+
+| Finding | Outcome |
+|---|---|
+| F1 a stored trailing newline is dropped on Windows | Fixed, and wider than reported: libsecret's `secret-tool` (tool/secret-tool.c, `write_password_stdout`) adds its newline only when stdout is a terminal, so Linux lost the character too. The one-newline trim now applies only to macOS (`security -w` always adds one); Windows and Linux output is the value as stored. Tests: per-platform trim (fakes), the Windows round-trip value ends with `\n` and reads whole. pi's suggested fix (a newline from the Windows script) would have left Linux wrong. |
+| F2 `save-password.sh` doesn't refuse a name another program uses; `--remove` aborts silently | Fixed in the script (the reader's commands stay as specified): before saving or removing, an item under the name that isn't the script's own (account / `application` `imap-email-mcp`) is refused and left alone; `--remove` of a missing item says "nothing removed" (`secret-tool clear` exits 1 when nothing matched, which `set -e` turned into a silent stop). pi's "both tools print every match" is wrong (each prints the first), but the wrong-item read stands. Tests: `save-password.sh` under bash with stand-ins for `uname` and `secret-tool`. Limit: an item another program adds under the name after the script saved one is not detected (secret-tool cannot list attributes without printing secrets). |
+| C1 `index.js`'s success path untested | Fixed: the round-trip starts `index.js` with the test credential, expects "running on stdio" and exit 0 on stdin close, and no value in its output. |
+| C2 `save-password.sh` untested | Fixed: the three `save-password.sh` tests above (stdin, never an argument, read-back, refusal, `--remove`). They run on every OS with bash (Git for Windows' `usr\bin\bash.exe` on Windows), skipped only where none exists. |
+| C3 macOS/Linux exit codes pinned by fakes only | By design: the spec allows only the Windows round-trip. libsecret's source confirms lookup's exit 1 for not-found and errors alike. |
+| C4 README omits the NUL rule and the bad-name problem | Fixed in the README (name rule, troubleshooting entry). A NUL can't reach `loadConfig` from a real environment; the check guards hand-built configs. |
+| C5 the printed env line is unquoted | Fixed: both scripts print `"IMAP_PASSWORD_CREDENTIAL": <name as a JSON string>`; README step 2 says to quote such a name in a shell command. Tests: the printed line parses as JSON holding an awkward name (`.sh` and, on Windows, `.ps1` saving from stdin, read by the server's reader, then `--remove`). |
+| C6 Windows read errors other than not-found are "exit 1" | Fixed: the script exits 3 when `CredReadW` fails otherwise ("Credential Manager refused the read (exit 3)"); `Add-Type` stays outside the catch, so a compile failure is still exit 1. Tests: the reason, and the script's shape. |
+| C7 embeddings must call `resolvePasswords` | Fixed: one line in the README's Development section. |
+| (own) `save-password.sh` ships in `files`; a Windows checkout (autocrlf) would pack it with CRLF | `.gitattributes`: `*.sh text eol=lf`. |

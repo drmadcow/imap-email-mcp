@@ -54,12 +54,38 @@ if [ "$platform" = secret-service ] && ! command -v secret-tool >/dev/null 2>&1;
   exit 1
 fi
 
-if [ "$remove" = 1 ]; then
+# Whether any item has this service name (the one the server reads: it asks by the name alone), and whether one of
+# this script's own (account / application imap-email-mcp) does. Neither shows a value: security without -w or -g
+# prints only attributes, and secret-tool's output goes to /dev/null.
+any_item() {
   if [ "$platform" = macos ]; then
-    if ! /usr/bin/security delete-generic-password -s "$name" -a "$ACCOUNT" >/dev/null 2>&1; then
-      echo "No Keychain item \"$name\" (account $ACCOUNT); nothing removed." >&2
-      exit 1
-    fi
+    /usr/bin/security find-generic-password -s "$name" >/dev/null 2>&1
+  else
+    secret-tool lookup service "$name" >/dev/null 2>&1
+  fi
+}
+own_item() {
+  if [ "$platform" = macos ]; then
+    /usr/bin/security find-generic-password -s "$name" -a "$ACCOUNT" >/dev/null 2>&1
+  else
+    secret-tool lookup service "$name" application "$ACCOUNT" >/dev/null 2>&1
+  fi
+}
+
+# Another program's item under this name: the server could read it instead of ours, so leave it and stop.
+if ! own_item && any_item; then
+  echo "A credential named \"$name\" already exists and was not made by this script; it was left alone." >&2
+  echo "Choose another name." >&2
+  exit 1
+fi
+
+if [ "$remove" = 1 ]; then
+  if ! own_item; then
+    echo "No credential named \"$name\" made by this script; nothing removed." >&2
+    exit 1
+  fi
+  if [ "$platform" = macos ]; then
+    /usr/bin/security delete-generic-password -s "$name" -a "$ACCOUNT" >/dev/null
   else
     secret-tool clear service "$name" application "$ACCOUNT"
   fi
@@ -68,8 +94,8 @@ if [ "$remove" = 1 ]; then
 fi
 
 if [ "$platform" = macos ]; then
-  # -w as the last option makes security prompt for the password (twice, without echo). -U replaces an item of
-  # this script's own (same service and account); another program's item has another account and is left alone.
+  # -w as the last option makes security prompt for the password (twice, without echo). -U replaces this script's
+  # own item (same service and account); another program's item under the name was refused above.
   /usr/bin/security add-generic-password -U -s "$name" -a "$ACCOUNT" -l "imap-email-mcp: $name" -w
   if ! /usr/bin/security find-generic-password -s "$name" -a "$ACCOUNT" -w >/dev/null 2>&1; then
     echo "Saved \"$name\", but it could not be read back." >&2
@@ -105,5 +131,11 @@ else
 fi
 
 echo "Saved the password as \"$name\" in $store and read it back (not shown)."
-echo "Use it in the MCP server's environment instead of IMAP_PASSWORD (or SMTP_PASSWORD):"
-echo "  IMAP_PASSWORD_CREDENTIAL=$name"
+# The name as a JSON string, for the client's config file (a name may hold spaces, quotes or a backslash).
+json=${name//\\/\\\\}
+json=${json//\"/\\\"}
+json=${json//$'\t'/\\t}
+json=${json//$'\r'/\\r}
+json=${json//$'\n'/\\n}
+echo "Use it in the MCP server's environment instead of IMAP_PASSWORD (or SMTP_PASSWORD), e.g. in the client's JSON config:"
+echo "  \"IMAP_PASSWORD_CREDENTIAL\": \"$json\""

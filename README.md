@@ -145,7 +145,7 @@ Add to your config file:
 
 `IMAP_PASSWORD` sits in plain text in your MCP client's config file. Instead, store the password in your operating system's credential store and give the server only its name:
 
-1. From the folder of your clone, save it under a name of your choice (here `imap-email-mcp`). The script asks for the password twice without echo (it is never a command-line argument), saves it, checks it can be read back without printing it, and prints the line to use:
+1. From the folder of your clone, save it under a name of your choice (here `imap-email-mcp`). The script asks for the password twice without echo (it is never a command-line argument), saves it, checks it can be read back without printing it, and prints the setting to use (as a JSON string, for the client's config file):
    - **Windows** (Credential Manager, a Generic credential):
      ```powershell
      powershell -NoProfile -ExecutionPolicy Bypass -File save-password.ps1 imap-email-mcp
@@ -154,16 +154,17 @@ Add to your config file:
      ```bash
      ./save-password.sh imap-email-mcp
      ```
-2. In the MCP client's config, replace `IMAP_PASSWORD=...` with `IMAP_PASSWORD_CREDENTIAL=imap-email-mcp`. For a separate SMTP password, save a second one and set `SMTP_PASSWORD_CREDENTIAL`; otherwise SMTP uses the IMAP password.
+2. In the MCP client's config, replace `IMAP_PASSWORD=...` with `IMAP_PASSWORD_CREDENTIAL=imap-email-mcp` (in a shell command such as `claude mcp add -e`, quote a name that holds spaces or quotes). For a separate SMTP password, save a second one and set `SMTP_PASSWORD_CREDENTIAL`; otherwise SMTP uses the IMAP password.
 3. To delete it: the same command with `--remove`.
 
 How it works:
 
 - The server reads the credential **once at startup**, with a fixed command run without a shell: on Windows `powershell.exe` (from `%SystemRoot%`) calling `CredReadW`, with the name passed in an environment variable; on macOS `/usr/bin/security find-generic-password -s <name> -w`; on Linux `secret-tool lookup service <name>`. The password is then held only in memory: it never appears in a log, an error, a tool result or a command line. No native module is installed.
 - If the credential can't be read (missing, a locked keyring that isn't unlocked within 30 seconds, `secret-tool` not installed), the server stops at startup with an error naming the variable and the credential, never the value.
-- A credential you create yourself works too: a Windows **Generic** credential whose Internet or network address is the name (Control Panel > Credential Manager > Windows Credentials), a macOS Keychain item whose service ("Where") is the name, or a Secret Service item with the attribute `service` set to the name. `save-password.ps1` replaces or removes only credentials it created itself, and `save-password.sh` only items with its own account (`imap-email-mcp`).
+- The value is used exactly as stored, a trailing newline included (only the newline `security -w` adds on macOS is dropped).
+- A credential you create yourself works too: a Windows **Generic** credential whose Internet or network address is the name (Control Panel > Credential Manager > Windows Credentials), a macOS Keychain item whose service ("Where") is the name, or a Secret Service item with the attribute `service` set to the name. The scripts replace or remove only credentials they created themselves (`save-password.ps1` marks them with its comment, `save-password.sh` with its own account or `application` attribute, `imap-email-mcp`), and refuse a name another program's credential already uses, since the server would read that one.
 - With standard input redirected, `save-password.ps1` and (on Linux) `save-password.sh` read the password as one line from it, for scripted setups.
-- The name may not start with `-`; leading and trailing spaces are trimmed.
+- The name may not start with `-` or hold a NUL character; leading and trailing spaces are trimmed.
 - This protects the password in the config file and backups of it. Any program running as you can still read your credential store, as it can read the config file.
 
 ### Provider Settings
@@ -273,8 +274,9 @@ Once configured, use natural language:
 - At startup the server stops; in `create_draft`, `update_draft` or `send_email` nothing was saved or sent. Fix the file (or the path), or give `signature: false` for a message that should go out unsigned.
 
 **`IMAP_PASSWORD_CREDENTIAL: Could not read the credential "..." from ...`** (or `SMTP_PASSWORD_CREDENTIAL: ...`)
-- At startup the server couldn't read the stored password, and stopped. The reason follows the store's name: no credential has that name (check the spelling; on Windows it must be a Generic credential), `secret-tool` isn't installed, the keyring is locked and wasn't unlocked within 30 seconds, or the credential is empty. Create or replace it with `save-password.ps1` or `save-password.sh` (see [Keeping your password out of the config](#keeping-your-password-out-of-the-config)).
+- At startup the server couldn't read the stored password, and stopped. The reason follows the store's name: no credential has that name (check the spelling; on Windows it must be a Generic credential), `secret-tool` isn't installed, the keyring is locked and wasn't unlocked within 30 seconds, Windows refused the read (`Credential Manager refused the read`), or the credential is empty. Create or replace it with `save-password.ps1` or `save-password.sh` (see [Keeping your password out of the config](#keeping-your-password-out-of-the-config)).
 - **"IMAP_PASSWORD and IMAP_PASSWORD_CREDENTIAL are both set"** (or the SMTP pair): remove one of the two.
+- **"IMAP_PASSWORD_CREDENTIAL must not start with "-" or contain a NUL character"** (or the SMTP one): rename the credential (a leading `-` would read as an option to `security` or `secret-tool`).
 
 **Connection timeout**
 - Check your `IMAP_HOST` is correct
@@ -315,7 +317,9 @@ npm test
 
 The tests run the server against a mock IMAP server ([hoodiecrow-imap](https://github.com/postalsys/hoodiecrow-imap)) in two layouts (Gmail-style and Dovecot-style without MOVE/UIDPLUS) and a local SMTP server. No real mailbox is touched.
 
-`test/credentials.test.js` covers the credential-store reader (`credentials.js`) with a stand-in for `execFile` on every OS; on Windows it also writes one uniquely named test credential to Credential Manager, reads it back with the server's reader and deletes it.
+`test/credentials.test.js` covers the credential-store reader (`credentials.js`) with a stand-in for `execFile` on every OS, and `save-password.sh`'s Linux path under bash with stand-ins for `uname` and `secret-tool` (on Windows, Git for Windows' bash); on Windows it also writes uniquely named test credentials to Credential Manager (directly and through `save-password.ps1`), reads them back with the server's reader, starts `index.js` with one, and deletes them.
+
+Embedding the server: `loadConfig` only records `IMAP_PASSWORD_CREDENTIAL` / `SMTP_PASSWORD_CREDENTIAL`; call `resolvePasswords(config)` from `credentials.js` between `validateConfig` and `createServer`, as `index.js` does, or the server has no password.
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the tests and `npm audit --omit=dev` on every push and pull request, on Linux and Windows with Node 20 and 22.
 

@@ -2,6 +2,7 @@
  * B8: the mail password from the OS credential store (credentials.js, loadConfig/validateConfig, index.js).
  * The reader is driven through an injected execFile on every OS; one real round-trip through Windows Credential
  * Manager runs only on Windows (it writes a uniquely named test credential and deletes it in a finally).
+ * save-password.sh's Linux path runs under bash with stand-ins for uname and secret-tool (a JSON file as the keyring).
  */
 
 import { describe, it } from 'node:test';
@@ -9,6 +10,9 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import {
   CREDENTIAL_TIMEOUT_MS,
   WINDOWS_NAME_VAR,
@@ -79,6 +83,9 @@ describe('credential store: the command per platform (B8)', () => {
       assert.ok(!args.some((a) => a.includes(piece)), `an argument holds ${JSON.stringify(piece)}`);
     }
     assert.ok(script.includes(`$env:${WINDOWS_NAME_VAR}`), 'the script reads the name from the environment');
+    // A CredReadW failure other than "not found" is its own exit (3); Add-Type stays outside that catch.
+    assert.match(script, /try \{ \$blob = \[ImapEmailMcpCredRead\]::Read\(\$env:IMAP_EMAIL_MCP_CREDENTIAL_NAME\) \} catch \{ exit 3 \}/);
+    assert.ok(script.indexOf('Add-Type') < script.indexOf('try {'), 'Add-Type is not inside the try');
     // The child keeps the rest of the environment but never gets a password variable or a stale name.
     assert.equal(options.env.Path, 'C:\\x');
     assert.equal(options.env.IMAP_PASSWORD, undefined);
@@ -128,20 +135,37 @@ describe('credential store: reading the output and the failures (B8)', () => {
     assert.equal(await read('pässwörd ✓\n'), 'pässwörd ✓', 'UTF-8 output');
   });
 
+  it('only macOS output is trimmed: secret-tool (not on a terminal) and the Windows script add no newline', async () => {
+    for (const platform of ['win32', 'linux']) {
+      const read = (out) => readCredential('n', { platform, env: {}, execFile: fakeExec([null, out]) });
+      assert.equal(await read(`${SECRET}\n`), `${SECRET}\n`, `${platform}: a stored trailing newline is kept`);
+      assert.equal(await read(`${SECRET}\r\n`), `${SECRET}\r\n`, platform);
+      assert.equal(await read(SECRET), SECRET, platform);
+      assert.equal(await read('\n'), '\n', `${platform}: a newline alone is a value, not empty`);
+    }
+    const mac = (out) => readCredential('n', { platform: 'darwin', env: {}, execFile: fakeExec([null, out]) });
+    assert.equal(await mac(`${SECRET}\n`), SECRET);
+    assert.equal(await mac(`${SECRET}\n\n`), `${SECRET}\n`, 'macOS: a stored trailing newline survives the tool\'s own');
+    assert.match((await rejection(mac('\n'))).message, /it is empty/, 'macOS: the tool\'s newline alone is empty');
+  });
+
   it('a non-zero exit, a timeout, a missing tool or an empty value is an error naming the credential, never the value', async () => {
     const cases = [
       ['win32', Object.assign(new Error(`Command failed: ${SECRET}`), { code: 2 }), /no Generic credential has this name/],
       ['win32', Object.assign(new Error('x'), { code: 1 }), /the command failed \(exit 1\)/],
+      ['win32', Object.assign(new Error('x'), { code: 3 }), /Credential Manager refused the read \(exit 3\)/],
+      ['linux', Object.assign(new Error('x'), { code: 3 }), /the command failed \(exit 3\)/],
       ['darwin', Object.assign(new Error('x'), { code: 44 }), /no Keychain item has this service name/],
       ['linux', Object.assign(new Error('x'), { code: 1 }), /not found, or the keyring could not be read \(exit 1\)/],
       ['linux', Object.assign(new Error('x'), { code: 'ENOENT' }), /secret-tool was not found: install libsecret-tools/],
       ['darwin', Object.assign(new Error('x'), { killed: true, signal: 'SIGTERM', code: null }), /longer than 30 s/],
       ['win32', Object.assign(new Error('x'), { killed: true, signal: 'SIGTERM', code: null }), /longer than 30 s/],
       ['linux', null, /it is empty/],
+      ['win32', null, /it is empty/],
     ];
     for (const [platform, err, reason] of cases) {
       // The fake prints the password even when it fails: none of it may reach the error.
-      const exec = fakeExec([err, err ? `${SECRET}\n` : '\n']);
+      const exec = fakeExec([err, err ? `${SECRET}\n` : '']);
       const e = await rejection(readCredential(AWKWARD, { platform, env: {}, execFile: exec }));
       assert.match(e.message, reason, `${platform}: ${e.message}`);
       assert.ok(e.message.includes(JSON.stringify(AWKWARD)), 'names the credential');
@@ -263,6 +287,28 @@ describe('IMAP_PASSWORD_CREDENTIAL and SMTP_PASSWORD_CREDENTIAL at startup (B8)'
   });
 });
 
+/**
+ * Starts index.js with the given mail settings (no password variables), closes its stdin once it says it is running
+ * on stdio (so it exits 0), and resolves { code, stderr }.
+ */
+function startIndex(settings) {
+  const env = { ...process.env, ...settings };
+  for (const k of ['IMAP_PASSWORD', 'SMTP_PASSWORD', 'SMTP_PASSWORD_CREDENTIAL']) delete env[k];
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../index.js', import.meta.url))], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (d) => {
+    stderr += d;
+    if (/running on stdio/.test(stderr)) child.stdin.end();
+  });
+  const guard = setTimeout(() => child.kill(), 60000);
+  return new Promise((resolve) =>
+    child.on('exit', (code) => {
+      clearTimeout(guard);
+      resolve({ code, stderr });
+    })
+  );
+}
+
 /** Runs a PowerShell script with the given extra environment; resolves { code, stdout, stderr }. */
 function powershell(script, extraEnv) {
   const { file } = credentialCommand('x', { platform: 'win32' });
@@ -322,7 +368,8 @@ describe('credential store: a real round-trip through Windows Credential Manager
   it('a Generic credential written with CredWriteW is read back by the server\'s reader, then deleted', async () => {
     // Unique and test-only; the name has the awkward characters, the value non-ASCII, spaces and quotes.
     const name = `imap-email-mcp-test-${randomUUID()} it's "q"; $(x)\nline2`;
-    const value = `pw-${randomUUID()} ünï ✓ "q" $(y)`;
+    // It ends with a newline: the reader keeps a stored trailing newline (only macOS's tool adds one of its own).
+    const value = `pw-${randomUUID()} ünï ✓ "q" $(y)\n`;
     let written = false;
     try {
       const w = await powershell(TEST_CRED_SCRIPT, { TEST_CRED_ACTION: 'write', TEST_CRED_NAME: name, TEST_CRED_VALUE: value });
@@ -331,6 +378,11 @@ describe('credential store: a real round-trip through Windows Credential Manager
       assert.equal(await readCredential(name), value);
       const loaded = await resolvePasswords(loadConfig({ IMAP_HOST: 'h', IMAP_USER: 'u', IMAP_PASSWORD_CREDENTIAL: name }));
       assert.deepEqual([loaded.imap.pass, loaded.smtp.pass], [value, value]);
+      // index.js reads it at startup and starts; nothing it prints holds the value.
+      const started = await startIndex({ IMAP_HOST: '127.0.0.1', IMAP_USER: 'u', IMAP_PASSWORD_CREDENTIAL: name });
+      assert.equal(started.code, 0, started.stderr);
+      assert.match(started.stderr, /running on stdio/);
+      assert.ok(!started.stderr.includes(value.trim()), 'the password was printed');
     } finally {
       // Always try the delete (a failed write may still have stored it); 3 = there was nothing to delete.
       const d = await powershell(TEST_CRED_SCRIPT, { TEST_CRED_ACTION: 'delete', TEST_CRED_NAME: name });
@@ -339,5 +391,156 @@ describe('credential store: a real round-trip through Windows Credential Manager
     const gone = await rejection(readCredential(name));
     assert.match(gone.message, /no Generic credential has this name/);
     assert.ok(!gone.message.includes(value));
+  });
+
+  it('save-password.ps1 saves from standard input, prints the name as a JSON string, and --remove deletes it', async () => {
+    const name = `imap-email-mcp-test-${randomUUID()} it's "q" \\ $(x)`;
+    const value = `pw-${randomUUID()} ünï "z"`;
+    const { file } = credentialCommand('x', { platform: 'win32' });
+    const script = fileURLToPath(new URL('../save-password.ps1', import.meta.url));
+    const run = (args, stdin = '') =>
+      new Promise((resolve) => {
+        const child = execFile(file, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, ...args], { timeout: 60000, windowsHide: true }, (err, stdout, stderr) =>
+          resolve({ code: err ? err.code ?? 'killed' : 0, stdout, stderr })
+        );
+        child.stdin.end(stdin);
+      });
+    let removed = false;
+    try {
+      const r = await run([name], `${value}\r\n`);
+      assert.equal(r.code, 0, r.stderr);
+      const line = r.stdout.split(/\r?\n/).find((l) => l.includes('"IMAP_PASSWORD_CREDENTIAL":'));
+      assert.ok(line, r.stdout);
+      assert.equal(JSON.parse(`{${line}}`).IMAP_PASSWORD_CREDENTIAL, name, 'the printed line is valid JSON holding the name');
+      assert.ok(!(r.stdout + r.stderr).includes(value), 'the password was shown');
+      assert.equal(await readCredential(name), value, 'the server reads what the script saved');
+      const rm = await run([name, '--remove']);
+      assert.equal(rm.code, 0, rm.stderr);
+      removed = true;
+    } finally {
+      if (!removed) await powershell(TEST_CRED_SCRIPT, { TEST_CRED_ACTION: 'delete', TEST_CRED_NAME: name });
+    }
+    assert.match((await rejection(readCredential(name))).message, /no Generic credential has this name/);
+  });
+});
+
+/**
+ * bash for save-password.sh: Git for Windows' on Windows (usr\\bin\\bash.exe, not the bin\\bash.exe wrapper, which puts
+ * its own directories ahead of the stand-ins on PATH), /bin/bash elsewhere; null when there is none.
+ */
+function findBash() {
+  if (process.platform !== 'win32') return existsSync('/bin/bash') ? '/bin/bash' : null;
+  const file = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'bash.exe');
+  return existsSync(file) ? file : null;
+}
+const BASH = findBash();
+
+/**
+ * The secret-tool stand-in: store / lookup / clear on a JSON keyring file, like libsecret (lookup prints the first
+ * match with no newline, exit 1 when none; clear exits 1 when nothing matched), logging each argv.
+ */
+const SECRET_TOOL_STUB = `import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+const dir = process.env.STUB_DIR;
+const file = dir + '/keyring.json';
+const items = JSON.parse(readFileSync(file, 'utf8'));
+const [action, ...rest] = process.argv.slice(2);
+appendFileSync(dir + '/argv.log', JSON.stringify(process.argv.slice(2)) + '\\n');
+const pairs = rest.filter((a) => !a.startsWith('--'));
+const attrs = {};
+for (let i = 0; i + 1 < pairs.length; i += 2) attrs[pairs[i]] = pairs[i + 1];
+const matches = (item) => Object.entries(attrs).every(([k, v]) => item.attrs[k] === v);
+const same = (item) => JSON.stringify(Object.entries(item.attrs).sort()) === JSON.stringify(Object.entries(attrs).sort());
+if (action === 'lookup') {
+  const hit = items.find(matches);
+  if (!hit) process.exit(1);
+  process.stdout.write(hit.secret);
+} else if (action === 'clear') {
+  const kept = items.filter((item) => !matches(item));
+  if (kept.length === items.length) process.exit(1);
+  writeFileSync(file, JSON.stringify(kept));
+} else if (action === 'store') {
+  let secret = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => (secret += d));
+  process.stdin.on('end', () => writeFileSync(file, JSON.stringify([...items.filter((item) => !same(item)), { attrs, secret }])));
+} else process.exit(2);
+`;
+
+describe('save-password.sh on Linux, with stand-ins for uname and secret-tool (B8)', { skip: !BASH && 'no bash (Git for Windows) found' }, () => {
+  const script = fileURLToPath(new URL('../save-password.sh', import.meta.url));
+
+  /** A fresh stand-in keyring holding `items`; run(args, stdin) runs the script against it. */
+  function keyring(items) {
+    const dir = mkdtempSync(join(tmpdir(), 'imap-email-mcp-test-sh-'));
+    const fwd = (p) => p.replace(/\\/g, '/');
+    writeFileSync(join(dir, 'keyring.json'), JSON.stringify(items));
+    writeFileSync(join(dir, 'secret-tool.mjs'), SECRET_TOOL_STUB);
+    writeFileSync(join(dir, 'uname'), '#!/bin/sh\necho Linux\n');
+    writeFileSync(join(dir, 'secret-tool'), `#!/bin/sh\nexec "${fwd(process.execPath)}" "${fwd(join(dir, 'secret-tool.mjs'))}" "$@"\n`);
+    chmodSync(join(dir, 'uname'), 0o755);
+    chmodSync(join(dir, 'secret-tool'), 0o755);
+    const env = { ...process.env, STUB_DIR: fwd(dir), MSYS_NO_PATHCONV: '1', MSYS2_ARG_CONV_EXCL: '*' };
+    const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
+    env[pathKey] = dir + delimiter + (env[pathKey] || '');
+    const run = (args, stdin = '') =>
+      new Promise((resolve) => {
+        const child = execFile(BASH, [script, ...args], { env, timeout: 60000, windowsHide: true }, (err, stdout, stderr) =>
+          resolve({ code: err ? err.code ?? 'killed' : 0, stdout, stderr })
+        );
+        child.stdin.end(stdin);
+      });
+    const items_ = () => JSON.parse(readFileSync(join(dir, 'keyring.json'), 'utf8'));
+    const argv = () => (existsSync(join(dir, 'argv.log')) ? readFileSync(join(dir, 'argv.log'), 'utf8') : '');
+    return { run, items: items_, argv, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  }
+
+  it('saves from standard input, never as an argument, reads it back and prints the name as a JSON string', async () => {
+    const k = keyring([]);
+    try {
+      const name = `review it's "q" \\ $(x)`;
+      const r = await k.run([name], 'pw ünï "z" $(y)\n');
+      assert.equal(r.code, 0, r.stderr);
+      assert.deepEqual(k.items(), [{ attrs: { service: name, application: 'imap-email-mcp' }, secret: 'pw ünï "z" $(y)' }]);
+      const line = r.stdout.split('\n').find((l) => l.includes('"IMAP_PASSWORD_CREDENTIAL":'));
+      assert.ok(line, r.stdout);
+      assert.equal(JSON.parse(`{${line}}`).IMAP_PASSWORD_CREDENTIAL, name, 'the printed line is valid JSON holding the name');
+      for (const out of [r.stdout, r.stderr, k.argv()]) assert.ok(!out.includes('ünï'), `the password was shown or passed: ${out}`);
+    } finally {
+      k.cleanup();
+    }
+  });
+
+  it('refuses a name another program already uses, for saving and for --remove, and leaves that item alone', async () => {
+    const foreign = { attrs: { service: 'shared', application: 'other-app' }, secret: 'theirs' };
+    const k = keyring([foreign]);
+    try {
+      for (const args of [['shared'], ['shared', '--remove']]) {
+        const r = await k.run(args, 'mine\n');
+        assert.equal(r.code, 1, `${args}: ${r.stdout}`);
+        assert.match(r.stderr, /already exists and was not made by this script; it was left alone/);
+        assert.deepEqual(k.items(), [foreign], `${args}: the other program's item changed`);
+        assert.ok(!(r.stdout + r.stderr).includes('theirs'));
+      }
+      assert.ok(!k.argv().includes('"store"'), 'nothing was stored');
+    } finally {
+      k.cleanup();
+    }
+  });
+
+  it('--remove deletes only its own item, and says so when there is none', async () => {
+    const other = { attrs: { service: 'kept', application: 'imap-email-mcp' }, secret: 'k' };
+    const k = keyring([other]);
+    try {
+      const none = await k.run(['missing', '--remove']);
+      assert.equal(none.code, 1);
+      assert.match(none.stderr, /No credential named "missing" made by this script; nothing removed\./);
+      assert.equal((await k.run(['mine'], 'pw\n')).code, 0);
+      const r = await k.run(['mine', '--remove']);
+      assert.equal(r.code, 0, r.stderr);
+      assert.match(r.stdout, /Removed the credential "mine"\./);
+      assert.deepEqual(k.items(), [other]);
+    } finally {
+      k.cleanup();
+    }
   });
 });

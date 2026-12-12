@@ -179,5 +179,7 @@ $password = $null
 if (-not $ok) { [Console]::Error.WriteLine("Saved $shown, but reading it back did not give the same value."); exit 1 }
 
 Write-Output "Saved the password as $shown in Windows Credential Manager and read it back (not shown)."
-Write-Output 'Use it in the MCP server''s environment instead of IMAP_PASSWORD (or SMTP_PASSWORD):'
-Write-Output "  IMAP_PASSWORD_CREDENTIAL=$name"
+# The name as a JSON string, for the client's config file (a name may hold spaces, quotes or a backslash).
+$json = ConvertTo-Json -InputObject $name -Compress
+Write-Output 'Use it in the MCP server''s environment instead of IMAP_PASSWORD (or SMTP_PASSWORD), e.g. in the client''s JSON config:'
+Write-Output ('  "IMAP_PASSWORD_CREDENTIAL": ' + $json)
