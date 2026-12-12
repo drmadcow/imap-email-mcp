@@ -93,3 +93,7 @@ One branch off the last approved item, one PR: fix every line under a `Leftover 
 
 - D14: set the version to 2.1.0 (package.json, package-lock.json, server.js VERSION, a test that they match, README).
 - D13: the "unknown whether sent" error for `send_email` and `send_draft` (with a test that drops the SMTP connection after DATA).
+
+## 2.1.1: fixes from the 2.1.0 security audit and code review
+
+Spec: [R2.1.1](specs/R2.1.1-audit-fixes.md) · Status: PR #16

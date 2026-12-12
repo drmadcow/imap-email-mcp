@@ -8,7 +8,11 @@
 
   The password is asked for without echo and twice, to catch typos; it is never a command-line argument. With
   standard input redirected, one line is read from it instead (for scripting). After saving, the credential is read
-  back and compared, without printing it.
+  back and compared, without printing it. Windows PowerShell 5.1 pipes text as ASCII ($OutputEncoding), so a piped
+  password's non-ASCII characters arrive as "?": type it at the prompt instead (the script warns about a "?").
+
+  The credential's user name is imap-email-mcp: the server reads only a credential with that user name, so another
+  program's credential under the same name is never sent to a mail server.
 
   The script only replaces or removes a credential it created itself (marked by its comment), so a name that is
   already used by another program's credential is refused.
@@ -175,6 +179,13 @@ if ([Console]::IsInputRedirected) {
   $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding $false))
   $password = $reader.ReadLine()
   if ($null -eq $password) { $password = '' }
+  # Windows PowerShell 5.1 pipes text to a program in $OutputEncoding (ASCII by default), so every non-ASCII character
+  # of a piped password arrives as "?" and can't be told from a real one (2.1.1, CR6). Saved as read, with a warning.
+  if ($password.Contains('?')) {
+    Write-Utf8Line -ToError ('Warning: the password read from standard input has a "?". If you piped it from Windows PowerShell 5.1, its non-ASCII')
+    Write-Utf8Line -ToError ('characters may have become "?": run the script without a pipe and type it, or first set')
+    Write-Utf8Line -ToError ('$OutputEncoding = New-Object System.Text.UTF8Encoding $false')
+  }
 } else {
   $password = Read-Secret "Mail password for $shown"
   $again = Read-Secret 'Again, to confirm'
