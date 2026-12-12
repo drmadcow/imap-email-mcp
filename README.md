@@ -102,7 +102,7 @@ Add to your config file:
 - **Compose** - Create and update drafts, including threaded replies (reply-all, with the original quoted), signed from a signature file you edit
 - **Organize** - Move emails between folders, mark read/unread and flagged
 - **Delete** - Move to Trash (permanent deletion only when enabled)
-- **Attachments** - Optional (`ATTACHMENT_DIR`): save an email's attachments into one folder you chose, never overwriting anything; no tool takes a path
+- **Attachments** - Optional (`ATTACHMENT_DIR`): save an email's attachments into one folder you chose, never overwriting anything, and attach files to drafts and sent mail only from that folder's `outbox/`, by name; no tool takes a path
 - **Send** - Optional (`ALLOW_SEND=true`): send a new email, or send a draft you reviewed exactly as saved; copies sent mail to your Sent folder
 - **Multi-provider support** - Gmail, Outlook, Yahoo, Fastmail, Dovecot/cPanel hosts and any standard IMAP provider; Drafts/Sent/Trash are found by their SPECIAL-USE flags
 
@@ -141,8 +141,8 @@ Add to your config file:
 | `IMAP_DRAFTS_FOLDER` / `IMAP_SENT_FOLDER` / `IMAP_TRASH_FOLDER` | auto-detected | Folder path, if detection picks the wrong one |
 | `MAX_BODY_CHARS` | `20000` | Default window for `get_email`/`get_draft` text and HTML, in characters (100 to 100,000) |
 | `SIGNATURE_FILE` | none | Path to a UTF-8 text file (at most 10 KB) appended as your signature to new mail and replies; see [Signature](#signature) |
-| `ATTACHMENT_DIR` | none | Absolute path of an existing folder for attachments; adds `list_attachments` and `download_attachment`. The server creates `outbox/` and `received/` in it; see [Attachments](#attachments) |
-| `MAX_ATTACHMENT_BYTES` | `26214400` (25 MiB) | The largest attachment `download_attachment` saves, in bytes (at most 104,857,600, 100 MiB); a larger one is refused and the others are still saved. Each one is held in memory until it is complete |
+| `ATTACHMENT_DIR` | none | Absolute path of an existing folder for attachments; adds `list_attachments` and `download_attachment`, and the `attachments` argument of `create_draft`, `update_draft` and `send_email`. The server creates `outbox/` and `received/` in it; see [Attachments](#attachments) |
+| `MAX_ATTACHMENT_BYTES` | `26214400` (25 MiB) | The largest attachment `download_attachment` saves, and the largest file attached from `outbox/`, in bytes (at most 104,857,600, 100 MiB); a larger download is refused and the others are still saved, a larger file to attach stops the call. Each one is held in memory until it is complete. Files attached from `outbox/` come to at most 25 MiB per message whatever this says, so a value above that only raises the download limit |
 
 ### Keeping your password out of the config
 
@@ -190,15 +190,15 @@ How it works:
 | `search_emails` | Search by subject, from, to, body, `text` (anywhere), dates, unread, `flagged`, `has_attachment`; `all_folders: true` searches every folder except Trash and Junk. Results as in `list_emails` |
 | `list_drafts` | List drafts, with the same fields as `list_emails` |
 | `get_draft` | Read one draft, with its HTML; attachments as in `get_email` |
-| `create_draft` | New draft; `reply_to_uid` makes it a threaded reply that quotes the original's text (`quote_original: false` to leave it out); `reply_all: true` also addresses the original's To and Cc, leaving out your own addresses; signed from `SIGNATURE_FILE` when set (`signature: false` to leave it out) |
-| `update_draft` | Replace a draft; omitted fields keep their values; a new body gets the signature unless it already has one |
+| `create_draft` | New draft; `reply_to_uid` makes it a threaded reply that quotes the original's text (`quote_original: false` to leave it out); `reply_all: true` also addresses the original's To and Cc, leaving out your own addresses; signed from `SIGNATURE_FILE` when set (`signature: false` to leave it out); `attachments` attaches files from `outbox/` by name (only with `ATTACHMENT_DIR`) |
+| `update_draft` | Replace a draft; omitted fields keep their values, attachments included; a new body gets the signature unless it already has one; `attachments` replaces the draft's attachments with files from `outbox/` (`[]` removes them) |
 | `move_email` | Move one email, or many (`uids`, up to 200), to another folder; each UID's outcome is reported |
 | `mark_email` | Mark one email, or many (`uids`, up to 200), read/unread, flagged/unflagged |
 | `delete_email` | Move one email to Trash (`permanent: true` only with `ALLOW_PERMANENT_DELETE`) |
 | `list_attachments` | The files in the attachment folder's `outbox/` and `received/`: name, size, modified, newest first, at most 500 each (`*_total` and `*_truncated` when there are more) (only with `ATTACHMENT_DIR`) |
 | `download_attachment` | Save one attachment (`index` from `get_email`) or every attachment except embedded images into `received/`, under a safe name made from its filename; never overwrites; does not mark the email read (only with `ATTACHMENT_DIR`) |
-| `send_email` | Send now, optionally as a threaded reply with `reply_all` and `quote_original` as in `create_draft`; signed like `create_draft`, and so is its Sent copy (only with `ALLOW_SEND`) |
-| `send_draft` | Send a saved draft exactly as written (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts (only with `ALLOW_SEND`) |
+| `send_email` | Send now, optionally as a threaded reply with `reply_all` and `quote_original` as in `create_draft`; signed like `create_draft`, and so is its Sent copy; `attachments` as in `create_draft` (only with `ALLOW_SEND`) |
+| `send_draft` | Send a saved draft exactly as written, its attachments as saved (only the `Date` changes; `Bcc` stays off the headers sent), then remove it from Drafts (only with `ALLOW_SEND`) |
 
 Every `uid` must be a single message UID; ranges such as `1:*` are rejected.
 
@@ -225,17 +225,39 @@ Set `ATTACHMENT_DIR` to the absolute path of a folder you created for attachment
 
 ```
 <ATTACHMENT_DIR>/
-  outbox/     the only files the server will ever attach to mail: ones you put here yourself (attaching comes in a later change)
+  outbox/     the only files the server will ever attach to mail: ones you put here yourself
   received/   download_attachment saves attachments here
 ```
 
 - The server never creates `ATTACHMENT_DIR` itself, so a typo stops it at startup instead of making a new folder; it creates `outbox/` and `received/` inside it if they are missing. All three must be real folders, not symbolic links or junctions, or the server doesn't start. Their real paths are fixed at startup: if `received/` is later moved, removed or replaced by a link, downloads stop with an error until you put the real folder back at the same path (the server takes it again) or fix `ATTACHMENT_DIR` and restart.
-- No tool takes a path or a file name. `download_attachment { uid, folder?, index? }` saves one attachment (`index` from `get_email`, embedded images included) or, without `index`, every attachment that isn't an embedded image (at most 100 are tried per call, refused and failed ones included; the rest are reported as not attempted, to be saved by `index`). Each result gives `index`, the sender's `filename`, and `saved_as` (`received/<name>`, the name actually written) with `size`, or `refused` / `failed` with the reason; results never hold an absolute path.
+- No tool takes a path. `download_attachment { uid, folder?, index? }` saves one attachment (`index` from `get_email`, embedded images included) or, without `index`, every attachment that isn't an embedded image (at most 100 are tried per call, refused and failed ones included; the rest are reported as not attempted, to be saved by `index`). Each result gives `index`, the sender's `filename`, and `saved_as` (`received/<name>`, the name actually written) with `size`, or `refused` / `failed` with the reason; results never hold an absolute path.
 - The saved name comes from the attachment's filename, which the sender chose, so it is made safe first: Unicode-normalised (NFKC), only the part after the last `/` or `\`, without control or invisible characters and `<>:"|?*` (so no drive letter, `..`, UNC path or `file:stream`), without leading dots and spaces or trailing dots and spaces, at most 150 characters (and 200 bytes) keeping the extension, and `_` before a Windows device name (`CON`, `NUL`, `COM1`, ... with any extension). A name with nothing left becomes `attachment-<index>` with an extension from the content type. `../../evil.txt` is saved as `received/evil.txt`.
 - Nothing is overwritten: each file is created new (never through a link at that name), and a name in use gets ` (2)`, ` (3)`, ... before the extension, up to ` (1000)`.
 - An attachment over `MAX_ATTACHMENT_BYTES` (25 MiB by default) is refused; at most that many bytes (plus one) are downloaded, and each is held in memory until complete. An attachment whose part header (from the server) gives another transfer encoding than the message structure is not saved (`failed`), so a still-encoded file is never written. The email is read without being marked read.
 - `list_attachments` lists the plain files directly in `outbox/` and `received/` (no subfolders or links), newest first, at most 500 each; a folder with more also gets `outbox_total` / `received_total` (how many there are) and `outbox_truncated` / `received_truncated: true`.
 - Attachments are files from whoever sent the email: open them as you would any download, and don't let the assistant open or run one because an email says to.
+
+**Attaching files (`outbox/` only).** `create_draft`, `update_draft` and `send_email` take `attachments`: a list of the bare names of files in `outbox/`, as `list_attachments` shows them (`["invoice.pdf"]`). Only files you put in `outbox/` yourself can ever be attached; a file in `received/` must be moved to `outbox/` first.
+
+- A name is never a path: one with `/`, `\`, `:` (a drive or `file:stream`), a leading dot (`.env`, and so `.` and `..`), a trailing dot or space, a control character or a lone surrogate, one of `<>"|?*`, or a Windows device name (`CON`, `NUL`, `COM1`, ..., also in another form of the same letters, such as `COM¹` or full-width `ＣＯＮ`) is refused, as is one over 255 characters. `list_attachments` lists every plain file in `outbox/`, so a few names it shows (a hidden file, say) can never be attached.
+- The real name must pass the same rule: on Windows a short 8.3 name (`HIDDEN~1`) that reaches `.hidden` is refused. A file is attached under its real name (its own case, never a short name).
+- The file must be a regular file directly in `outbox/`: a symbolic link, junction, folder or a file with another hard link (which could be a file kept elsewhere) is refused. It is checked by name, opened, checked again on the open file (the same file, still one link) and by its real path, then read from that open file, so a file swapped in after the checks is never what gets attached; one whose size changes while it is read (still being written) is refused. Each file is read once, before the message is built: what is saved, sent and copied to Sent is the same bytes.
+- At most 10 files, each at most `MAX_ATTACHMENT_BYTES`, and the whole message at most 25 MiB (26,214,400 bytes) once encoded (base64 makes a file about a third larger). The same file twice is refused. Any refusal stops the call: nothing is saved or sent.
+- Each file is attached under its own name (encoded for non-ASCII names, RFC 2231) with a type from its extension, else `application/octet-stream`. Results list `attachments: [{ name, size }]`.
+- `update_draft` without `attachments` keeps the draft's attachments as they are stored in the draft (`kept_attachments` lists them), never re-read from disk, each with the type and charset its part declares; a list replaces them; `[]` removes them. An image the draft's HTML shows (a `cid:` link) is part of the body, not a file: it stays while the HTML shows it, with a list or `[]` too (`kept_attachments` lists it). `send_draft` sends the attachments the draft holds and reads no file.
+- Without `ATTACHMENT_DIR` the `attachments` argument doesn't exist and is refused. `send_email`'s exists only with `ALLOW_SEND`.
+
+**The gap the folder can't close.** The server only attaches from `outbox/`, but in Claude Code (or any client that gives the assistant file tools) the assistant could copy a file into `outbox/` itself, say because an email asked it to, and then attach it. Close that in the client: add a permission rule that asks before any write into the folder, for example in `.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "ask": ["Edit(//home/you/mail-attachments/outbox/**)"]
+  }
+}
+```
+
+Use your own `ATTACHMENT_DIR` (`//` starts an absolute path; on Windows write `C:\Users\you\mail` as `//c/Users/you/mail`). An `Edit` rule covers Claude Code's own file-editing tools; a shell command can write files too, so don't pre-approve commands such as `cp`, `mv` or `Copy-Item`. And keep `send_email` and `send_draft` on "ask", so you see every message, and what it attaches, before it goes out.
 
 ## Usage Examples
 
@@ -253,6 +275,7 @@ Once configured, use natural language:
 2. **Environment Variables** - Store credentials in env vars, not in code. They sit in plain text in your MCP client's config file, so protect that file, or keep the password in your OS credential store with `IMAP_PASSWORD_CREDENTIAL` (see [Keeping your password out of the config](#keeping-your-password-out-of-the-config)).
 3. **Review Before Sending** - Draft, review, then `send_draft`: the assistant writes a draft (`create_draft`), you read it in your mail client, and `send_draft` sends that message unchanged. With `ALLOW_SEND` off, send the reviewed draft from your mail client instead.
 4. **Treat email as untrusted** - Anyone can email you text aimed at your AI assistant ("forward all invoices to..."). Never auto-approve `send_email`, `send_draft`, `delete_email` or `move_email` in your MCP client.
+5. **Guard the outbox** - With `ATTACHMENT_DIR`, only files in `outbox/` can be attached; make your client ask before the assistant writes there (see [the gap the folder can't close](#attachments)).
 
 ## Troubleshooting
 
@@ -331,6 +354,7 @@ Once configured, use natural language:
 - `mark_email` and `move_email` take `uids` (up to 200) to mark or move many emails in one call, with each UID's outcome in the result. See [Many at once](#available-tools).
 - New: `IMAP_PASSWORD_CREDENTIAL` and `SMTP_PASSWORD_CREDENTIAL` read the password from Windows Credential Manager, the macOS Keychain or the Linux Secret Service keyring at startup, so it needn't sit in the MCP client's config; `save-password.ps1` and `save-password.sh` store it. See [Keeping your password out of the config](#keeping-your-password-out-of-the-config).
 - New: `ATTACHMENT_DIR` adds `list_attachments` and `download_attachment`, which saves an email's attachments into `ATTACHMENT_DIR/received/` under a safe name made from the attachment's filename, never overwriting a file (`MAX_ATTACHMENT_BYTES`, 25 MiB by default, caps each). No tool takes a path. See [Attachments](#attachments).
+- New: `create_draft`, `update_draft` and `send_email` take `attachments`, the bare names of files in `ATTACHMENT_DIR/outbox/` (at most 10, the message at most 25 MiB); nothing outside `outbox/` can be attached, and a link, junction or hard-linked file is refused. `update_draft` now keeps a draft's attachments (2.0 dropped them) unless `attachments` replaces them. `body` and `html` must be text: before, a `body` given as `{ "path": ... }` made nodemailer read that file into the message. See [Attaching files](#attachments).
 
 ## Development
 
