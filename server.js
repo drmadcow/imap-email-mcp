@@ -1559,12 +1559,23 @@ function addWindow(out, key, w, offset) {
   if (offset > 0 && offset >= w.total) out[`${key}_past_end`] = true;
 }
 
+/** The largest message get_email, get_draft and update_draft read: its whole source is held and parsed in memory. */
+const MAX_READ_BYTES = 50 * 1024 * 1024;
+
 async function readMessage(client, folder, uid, { maxChars, includeHtml, offset = 0, htmlOffset = 0, structure = true, keepCidLinks = false }) {
   await client.mailboxOpen(folder, { readOnly: true });
   // The body structure is for the attachment list; a caller that doesn't show it (update_draft) passes structure: false.
-  const query = { uid: true, source: true, flags: true, ...(structure ? { bodyStructure: true } : {}) };
+  // At most MAX_READ_BYTES + 1 bytes of the source are fetched, in the same FETCH as its size, so a huge message is
+  // refused without being held whole.
+  const query = { uid: true, size: true, source: { maxLength: MAX_READ_BYTES + 1 }, flags: true, ...(structure ? { bodyStructure: true } : {}) };
   const msg = await client.fetchOne(String(uid), query, { uid: true });
   if (!msg || !msg.source) return null;
+  if (msg.size > MAX_READ_BYTES || msg.source.length > MAX_READ_BYTES) {
+    throw new InputError(
+      `UID ${uid} in "${folder}" is ${Math.max(msg.size ?? 0, msg.source.length)} bytes; the most read whole is ${MAX_READ_BYTES} bytes ` +
+        '(50 MiB). Its attachments can still be saved one at a time with download_attachment.'
+    );
+  }
   // update_draft keeps the HTML's cid: links (keepCidLinks), so a kept embedded image stays embedded, not a data: URL.
   const parsed = await simpleParser(msg.source, { keepCidLinks });
   const out = {
@@ -1810,16 +1821,23 @@ const dateValue = (date) => date.toUTCString().replace(/GMT/, '+0000');
 /** The most characters (Unicode code points) of the original's text a reply quotes. */
 const MAX_QUOTE_CHARS = 50000;
 
+/**
+ * The most bytes of the original's source a reply's quote reads (2 MiB): its text part comes first in almost every
+ * message, before any attachment. A longer message's quote ends with the truncation marker.
+ */
+const MAX_QUOTE_SOURCE_BYTES = 2 * 1024 * 1024;
+
 /** Structured addresses from an envelope list: a display name is untrusted text and is never re-parsed as an address. */
 const envelopeAddresses = (list) => (list || []).filter((a) => a.address).map((a) => ({ name: a.name || '', address: a.address }));
 
 /**
  * Threading data for a reply to `uid` in `folder`, the original's recipients (structured, from the envelope) and,
- * with `quote`, its plain text. The folder is opened read-only, so nothing marks the original read.
+ * with `quote`, its plain text, read from at most MAX_QUOTE_SOURCE_BYTES of its source. The folder is opened read-only,
+ * so nothing marks the original read.
  */
 async function replyContext(client, folder, uid, { quote }) {
   await client.mailboxOpen(folder, { readOnly: true });
-  const query = { uid: true, envelope: true, headers: ['references'], ...(quote ? { source: true } : {}) };
+  const query = { uid: true, envelope: true, headers: ['references'], ...(quote ? { size: true, source: { maxLength: MAX_QUOTE_SOURCE_BYTES } } : {}) };
   const msg = await client.fetchOne(String(uid), query, { uid: true });
   if (!msg) throw new InputError(`No message with UID ${uid} in "${folder}" to reply to`);
   const env = msg.envelope || {};
@@ -1838,6 +1856,8 @@ async function replyContext(client, folder, uid, { quote }) {
     // imapflow keeps an unparsable Date header as a string
     date: env.date instanceof Date && !Number.isNaN(env.date.getTime()) ? env.date : undefined,
     text: quote && msg.source ? (await simpleParser(msg.source)).text || '' : undefined,
+    // Only the start of a longer source was read, so its text may be cut short.
+    textCut: Boolean(quote && msg.size > MAX_QUOTE_SOURCE_BYTES),
   };
 }
 
@@ -1910,8 +1930,8 @@ function quoteOriginal(reply) {
   let text = (reply.text || '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
   if (!text) return null;
   const end = codePointCut(text, MAX_QUOTE_CHARS);
-  const truncated = end !== -1;
-  if (truncated) text = text.slice(0, end);
+  if (end !== -1) text = text.slice(0, end);
+  const truncated = end !== -1 || reply.textCut === true;
   const who = oneLine(reply.from?.name) || reply.from?.address || 'the sender';
   const attribution = reply.date ? `On ${dateValue(reply.date)}, ${who} wrote:` : `${who} wrote:`;
   const lines = text.split('\n');
@@ -2031,7 +2051,11 @@ function attachFiles(mail, files) {
   return mail;
 }
 
-/** Build the nodemailer message object from tool args (plus optional reply context). */
+/**
+ * Build the nodemailer message object from tool args, plus the reply context (replyContext) for a reply, else
+ * undefined. The options are replyOptions(args)'s: `{ replyAll }`, required (with reply_all a reply also addresses the
+ * original's To and Cc).
+ */
 function mailFromArgs(config, args, reply, { replyAll }) {
   let to = oneLine(textArg(args, 'to'));
   let cc = oneLine(textArg(args, 'cc'));

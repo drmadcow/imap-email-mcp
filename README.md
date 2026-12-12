@@ -204,7 +204,7 @@ Bridge's certificate is self-signed. Trusting it with `NODE_EXTRA_CA_CERTS` (set
 |------|-------------|
 | `list_folders` | List folders with their special use (Drafts, Sent, Trash...) |
 | `list_emails` | Most recently received emails in a folder; `unseen_only`, `since_date` and `before_date` combine. Each has `seen`, `flagged`, `has_attachments` and a `preview` (up to 160 characters of its text; `previews: false` leaves it out) |
-| `get_email` | Read one email (text, optional HTML, attachments with an `index`, embedded images marked `embedded: true`); long bodies are read in windows (`max_chars`, `offset`, and `html_offset` for the HTML); does not mark it read |
+| `get_email` | Read one email (text, optional HTML, attachments with an `index`, embedded images marked `embedded: true`); long bodies are read in windows (`max_chars`, `offset`, and `html_offset` for the HTML); an email over 50 MiB is refused (its attachments can still be saved with `download_attachment`); does not mark it read |
 | `search_emails` | Search by subject, from, to, body, `text` (anywhere), dates, unread, `flagged`, `has_attachment`; `all_folders: true` searches every folder except Trash and Junk. Results as in `list_emails` |
 | `list_drafts` | List drafts, with the same fields as `list_emails` |
 | `get_draft` | Read one draft, with its HTML; attachments as in `get_email` |
@@ -368,6 +368,7 @@ Once configured, use natural language:
 - A download whose write fails on a file system without file ids (FAT/exFAT, some network shares) leaves the file and names it in `failed`, instead of saying nothing; the server never deletes a file it can't prove it created.
 - `SMTP_SAVE_SENT=auto` recognises Proton Mail Bridge only by an IMAP ID name that starts with "proton" (any case, after leading spaces), not one that merely contains it.
 - `send_email` and `send_draft` report an SMTP failure after the message data was handed over (a timeout or a dropped connection before the server's reply) as "unknown whether it was sent", with advice to check Sent before retrying, instead of a plain error that invites a second send.
+- `get_email`, `get_draft` and `update_draft` refuse a message over 50 MiB, fetching at most that much of it; a reply's quote reads at most the first 2 MiB of the original (marked `[quoted text truncated]` when there is more). `unseen_only` must be `true` or `false`.
 
 ## What changed in 2.0.1
 

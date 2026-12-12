@@ -656,9 +656,17 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.deepEqual(addresses(fallback.parsed.to), ['dave@example.com'], 'an empty To takes the first Cc');
         assert.deepEqual(addresses(fallback.parsed.cc), ['erin@example.com']);
 
-        for (const args of [{ reply_all: true }, {}]) {
-          assert.match((await reply(7, { ...args, subject: 'nobody' })).error, /No one to reply to: every address .* is your own/);
+        for (const [args, fields] of [[{ reply_all: true }, 'Reply-To/From, To and Cc'], [{}, 'Reply-To/From']]) {
+          assert.equal(
+            (await reply(7, { ...args, subject: 'nobody' })).error,
+            `Error: No one to reply to: every address in the original's ${fields} is your own (EMAIL_FROM, SMTP_USER or IMAP_USER). Give to.`
+          );
         }
+        assert.equal(
+          (await reply(3, { reply_all: true, subject: 'nobody' })).error,
+          'Error: No one to reply to: the original has no address in its Reply-To/From, To and Cc. Give to.',
+          'with reply_all the message names the fields it read'
+        );
         assert.equal(await saved('nobody'), undefined, 'nothing saved');
       });
 
@@ -706,9 +714,16 @@ for (const layout of Object.keys(LAYOUTS)) {
         assert.equal((await saved('unquoted')).parsed.text.trim(), 'Just this');
 
         assert.match((await reply(4, { subject: 'bad', reply_all: 'yes' })).error, /reply_all must be true or false/);
-        for (const key of ['reply_all', 'quote_original']) {
-          const res = await call(client, 'create_draft', { to: 'a@example.com', subject: 'not a reply', [key]: false });
-          assert.match(res.error, new RegExp(`${key} is used only with reply_to_uid`));
+        const sender = await connectMcp(envFor(port, { ALLOW_SEND: 'true', SMTP_HOST: '127.0.0.1', SMTP_PORT: '9', SMTP_SECURE: 'false' }));
+        try {
+          for (const [c, tool] of [[client, 'create_draft'], [sender, 'send_email']]) {
+            for (const key of ['reply_all', 'quote_original']) {
+              const res = await call(c, tool, { to: 'a@example.com', subject: 'not a reply', [key]: false });
+              assert.equal(res.error, `Error: ${key} is used only with reply_to_uid`, tool);
+            }
+          }
+        } finally {
+          await sender.close();
         }
       });
 
@@ -1994,6 +2009,67 @@ describe('nodemailer content access', () => {
       await new Promise((resolve) => smtp.server.close(resolve));
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('bounded reads: get_email and a reply\'s quote never fetch a huge source whole (B3 F8)', () => {
+  /** A multipart message: `first` and `second` are its two parts' text, an attachment of `bytes` base64 bytes in between or after. */
+  const big = (subject, bytes, textFirst) => {
+    const line = `${'QUFB'.repeat(19)}\r\n`; // 78 bytes
+    const att = 'Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n' +
+      `Content-Disposition: attachment; filename="big.bin"\r\n\r\n${line.repeat(Math.ceil(bytes / line.length))}`;
+    const text = 'Content-Type: text/plain\r\n\r\nHello quote\r\n';
+    return {
+      raw: `From: Sam <sam@example.com>\r\nTo: me@example.com\r\nSubject: ${subject}\r\nMessage-ID: <${subject.replace(/ /g, '-')}@example.com>\r\n` +
+        'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="bb"\r\n\r\n' +
+        (textFirst ? `--bb\r\n${text}--bb\r\n${att}` : `--bb\r\n${att}--bb\r\n${text}`) + '--bb--\r\n',
+    };
+  };
+  let server;
+  let mcp;
+  const fetches = [];
+  before(async () => {
+    const storage = LAYOUTS.gmail.storage();
+    storage.INBOX = {
+      messages: [big('over the read limit', 50 * 1024 * 1024, true), big('quote first', 3 * 1024 * 1024, true), big('quote last', 3 * 1024 * 1024, false)],
+    };
+    const recordFetch = (s) => {
+      const original = s.getCommandHandler('UID FETCH');
+      s.setCommandHandler('UID FETCH', (connection, parsed, data, callback) => {
+        fetches.push(String(data));
+        return original(connection, parsed, data, callback);
+      });
+    };
+    server = hoodiecrow({ storage, plugins: [...LAYOUTS.gmail.plugins, recordFetch] });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    mcp = await connectMcp(envFor(server.address().port));
+  });
+  after(async () => {
+    await mcp.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  it('get_email refuses a message over 50 MiB, fetching at most 50 MiB and a byte of it; a smaller one reads whole', async () => {
+    fetches.length = 0;
+    const res = await call(mcp, 'get_email', { uid: 1 });
+    assert.match(res.error ?? JSON.stringify(res), /^Error: UID 1 in "INBOX" is \d+ bytes; the most read whole is 52428800 bytes \(50 MiB\)\. .*download_attachment/);
+    assert.ok(fetches.some((f) => f.includes('BODY.PEEK[]<0.52428801>')), fetches.join('\n'));
+    const ok = await call(mcp, 'get_email', { uid: 2 });
+    assert.equal(ok.text.trim(), 'Hello quote');
+    assert.equal(ok.attachments[0].filename, 'big.bin');
+  });
+
+  it("a reply's quote reads at most 2 MiB of the original: text found there is quoted and marked cut, text after it is not", async () => {
+    fetches.length = 0;
+    const first = await call(mcp, 'create_draft', { reply_to_uid: 2, body: 'Thanks' });
+    assert.ok(!first.error, first.error);
+    assert.ok(fetches.some((f) => f.includes('BODY.PEEK[]<0.2097152>')), fetches.join('\n'));
+    const last = await call(mcp, 'create_draft', { reply_to_uid: 3, body: 'Thanks' });
+    assert.ok(!last.error, last.error);
+    const drafts = await inspect(server.address().port, LAYOUTS.gmail.drafts);
+    const text = (subject) => drafts.find((m) => m.parsed.subject === subject).parsed.text;
+    assert.match(text('Re: quote first'), /^Thanks\n\nSam wrote:\n> Hello quote\n> \[quoted text truncated\]/);
+    assert.equal(text('Re: quote last').trim(), 'Thanks', 'no text in the first 2 MiB: nothing to quote');
   });
 });
 
