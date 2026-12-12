@@ -900,15 +900,32 @@ function writeAll(fd, chunks) {
 /**
  * Removes the file this call created and still holds open (`fd`) at `target`, only when the entry at `target` is that
  * same file (device and file id): a path that may lead somewhere else since is never used to remove anything else.
- * Called before `fd` is closed. Whether it was removed is not reported; a file it can't match is left.
+ * Called before `fd` is closed. Returns '' when the file was removed (or is gone), otherwise a sentence for the error
+ * naming the file left (`shown`, e.g. "received/x.pdf") and why. On a file system that reports no file ids (inode 0:
+ * FAT/exFAT, some network shares) the server can't prove the file is the one it created, so it is left (D16).
  */
-function removeCreated(fd, target) {
+function removeCreated(fd, target, shown) {
+  let mine;
+  let there;
   try {
-    const mine = fstatSync(fd, { bigint: true });
-    const there = lstatSync(target, { bigint: true });
-    if (mine.ino !== 0n && there.isFile() && there.ino === mine.ino && there.dev === mine.dev) unlinkSync(target);
-  } catch {
-    // gone already, or not readable: left as it is
+    mine = fstatSync(fd, { bigint: true });
+    there = lstatSync(target, { bigint: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') return '';
+    return ` ${shown} was left: it could not be checked (${err.code || err.message}); remove it yourself if it is incomplete.`;
+  }
+  if (mine.ino === 0n) {
+    return ` ${shown} was left: this file system gives no file ids, so the server can't prove it is the file it created; remove it yourself if it is incomplete.`;
+  }
+  if (!there.isFile() || there.ino !== mine.ino || there.dev !== mine.dev) {
+    return ` ${shown} was left: it is no longer the file the server created.`;
+  }
+  try {
+    unlinkSync(target);
+    return '';
+  } catch (err) {
+    if (err.code === 'ENOENT') return '';
+    return ` ${shown} was left: it could not be removed (${err.code || err.message}); remove it yourself if it is incomplete.`;
   }
 }
 
@@ -917,8 +934,8 @@ function removeCreated(fd, target) {
  * Each try checks received/ is still the folder found at startup, creates the file exclusively (never overwriting,
  * never following a link at the name) and checks the created file's real directory is received/'s real path before
  * writing. A file created and then not written (the check failed, or the write did) is removed again if it is still
- * the file created (removeCreated). Returns the name written, or null when every name was taken. Throws FolderChanged
- * when the folder changed.
+ * the file created (removeCreated); a file it can't remove is left and named in the error. Returns the name
+ * written, or null when every name was taken. Throws FolderChanged when the folder changed.
  */
 function writeReceived(folders, name, chunks) {
   const [stem, ext] = splitExtension(name);
@@ -944,23 +961,23 @@ function writeReceived(folders, name, chunks) {
     try {
       where = dirname(realpathSync.native(target));
     } catch (err) {
-      removeCreated(fd, target);
+      const left = removeCreated(fd, target, `received/${candidate}`);
       closeSync(fd);
-      throw new Error(`could not check received/${candidate} (${err.code || err.message})`);
+      throw new Error(`could not check received/${candidate} (${err.code || err.message})${left ? `.${left}` : ''}`);
     }
     if (where !== folders.received) {
       // Nothing is written. The empty file, wherever the path led, is removed only if it is still the one created.
-      removeCreated(fd, target);
+      const left = removeCreated(fd, target, `received/${candidate}`);
       closeSync(fd);
-      throw new FolderChanged(folderChanged('received', 'a file created in it resolved to another folder'));
+      throw new FolderChanged(`${folderChanged('received', 'a file created in it resolved to another folder')}${left}`);
     }
     try {
       writeAll(fd, chunks);
     } catch (err) {
-      // No partial file is left behind.
-      removeCreated(fd, target);
+      // No partial file is left behind, unless the server can't prove it is the one it created (D16): then it is named.
+      const left = removeCreated(fd, target, `received/${candidate}`);
       closeSync(fd);
-      throw new Error(`could not write received/${candidate} (${err.code || err.message})`);
+      throw new Error(`could not write received/${candidate} (${err.code || err.message})${left ? `.${left}` : ''}`);
     }
     closeSync(fd);
     return candidate;
@@ -1932,18 +1949,39 @@ function withSignature({ text, html }, signature) {
   };
 }
 
+/** Text with LF line breaks and no trailing ones. */
+const lfText = (text) => String(text ?? '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+
 /**
- * Whether a body already has a signature: in text, a "-- " delimiter line or the signature's lines as whole lines (any
- * line endings); in HTML, the "<br>-- <br>" delimiter withSignature writes or the current signature's block. The
- * delimiter catches a signature written before SIGNATURE_FILE was edited, so an update never stacks two.
+ * A stored draft's own signature block, as withSignature wrote it: in text, what follows its last "-- " line; in
+ * HTML, what follows its last "<br>-- <br>". Null when there is none (or nothing follows it). A reply's block runs on
+ * through the quote below the signature, which an edit of the draft's own body keeps too.
  */
-const textHasSignature = (text, signature) => {
-  const t = `\n${String(text ?? '').replace(/\r\n?/g, '\n')}\n`;
-  return t.includes('\n-- \n') || t.includes(`\n${signature}\n`);
+function storedSignatureBlocks(stored) {
+  const t = `\n${lfText(stored.text)}`;
+  const ti = t.lastIndexOf('\n-- \n');
+  const h = String(stored.html || '');
+  const hi = h.lastIndexOf('<br>-- <br>');
+  return {
+    text: ti === -1 ? null : t.slice(ti + 5) || null,
+    html: hi === -1 ? null : h.slice(hi + 11) || null,
+  };
+}
+
+/**
+ * Whether a new update_draft body already has a signature (D15): the exact block this server writes, "-- " then the
+ * signature as whole lines (any line endings), with the current signature or the stored draft's own block (so an
+ * edit of the draft's own body keeps the signature it was written with after SIGNATURE_FILE changed, and never gets
+ * a second). Any other "-- " line is the body's own text, and the body is signed.
+ */
+const textHasSignature = (text, signature, stored) => {
+  const t = `\n${lfText(text)}\n`;
+  return [signature, stored].some((block) => block && t.includes(`\n-- \n${block}\n`));
 };
-const htmlHasSignature = (html, signature) => {
+/** The same in HTML: "-- <br>" then the current signature escaped, or the stored draft's own block. */
+const htmlHasSignature = (html, signature, stored) => {
   const h = String(html ?? '');
-  return h.includes('<br>-- <br>') || h.includes(`-- <br>${signatureHtml(signature)}`);
+  return [signatureHtml(signature), stored].some((block) => block && h.includes(`-- <br>${block}`));
 };
 
 /** reply_all and quote_original: booleans, and only with reply_to_uid. */
@@ -2018,17 +2056,18 @@ function providerSavesSent(host) {
   return /(^|\.)(gmail\.com|googlemail\.com|office365\.com|outlook\.com|hotmail\.com|live\.com)$/i.test(host || '');
 }
 
-/** How much of the IMAP server's ID name is searched for "proton" (the server's own text, so bounded). */
-const SERVER_ID_NAME_CHARS = 200;
+/** How much of the IMAP server's ID name is read (the server's own text, so bounded): spaces and "proton" must fit in it. */
+export const SERVER_ID_NAME_CHARS = 200;
 
 /**
  * Whether the IMAP server's ID (imapflow's serverInfo, set when the server answered ID) names Proton Mail Bridge,
- * which files sent mail itself. The ID is the server's own text: it is only tested here, on a bounded prefix, and is
- * never shown in a result or used to pick a folder, path or recipient.
+ * which files sent mail itself: the name, trimmed, starts with "proton" in any case (D17), so a name that merely
+ * contains it ("Not Proton") doesn't count. The ID is the server's own text: it is only tested here, on a bounded
+ * prefix, and is never shown in a result or used to pick a folder, path or recipient.
  */
 function imapServerSavesSent(client) {
   const name = client?.serverInfo?.name;
-  return typeof name === 'string' && name.slice(0, SERVER_ID_NAME_CHARS).toLowerCase().includes('proton');
+  return typeof name === 'string' && /^proton/i.test(name.slice(0, SERVER_ID_NAME_CHARS).trim());
 }
 
 /**
@@ -2813,8 +2852,9 @@ export const handlers = {
       if (signature) {
         // A body that already has a signature (say, the draft's own body, edited, even if the file changed since) doesn't get a second one.
         const signed = withSignature(mail, signature);
-        if (newBody && !textHasSignature(mail.text, signature)) mail.text = signed.text;
-        if (newHtml && !htmlHasSignature(mail.html, signature)) mail.html = signed.html;
+        const own = storedSignatureBlocks(p);
+        if (newBody && !textHasSignature(mail.text, signature, own.text)) mail.text = signed.text;
+        if (newHtml && !htmlHasSignature(mail.html, signature, own.html)) mail.html = signed.html;
       }
       // Not given: every stored attachment is kept. Given: the files replace the draft's own, but an image the HTML
       // (as it will be saved) still shows stays, so the body never points at nothing.

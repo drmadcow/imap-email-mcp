@@ -6,7 +6,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ import { simpleParser } from 'mailparser';
 import { SMTPServer } from 'smtp-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createServer, loadConfig, sentCopySkipped, buildRaw, sendMessage, VERSION } from '../server.js';
+import { createServer, loadConfig, sentCopySkipped, buildRaw, sendMessage, SERVER_ID_NAME_CHARS, VERSION } from '../server.js';
 
 const require = createRequire(import.meta.url);
 const hoodiecrow = require('hoodiecrow-imap');
@@ -1059,6 +1059,51 @@ for (const layout of Object.keys(LAYOUTS)) {
           const k = await draft('sig kept');
           assert.equal(text(k), 'K2\n\n-- \nBrand New');
           assert.equal(k.parsed.html, '<p>K</p>', 'a kept part is never signed');
+        } finally {
+          writeFileSync(sigFile, SIG);
+        }
+      });
+
+      it('update_draft (D15): only this server\'s own signature block counts, not a body\'s own "-- " divider', async () => {
+        await call(client, 'create_draft', { to: 'a@example.com', subject: 'sig d15', body: 'A', html: '<p>A</p>', signature: false });
+        // A new body with its own divider, and HTML with its own <br>-- <br>: neither is a signature, both are signed.
+        await call(client, 'update_draft', {
+          uid: (await draft('sig d15')).uid,
+          body: 'Notes\n-- \nnot a signature',
+          html: '<p>Notes</p><br>-- <br>not a signature',
+        });
+        let d = await draft('sig d15');
+        assert.equal(text(d), 'Notes\n-- \nnot a signature\n\n-- \nDaryl Q\n<b>WebSpider</b> & co', 'the text divider is not a signature');
+        assert.equal(
+          d.parsed.html,
+          '<p>Notes</p><br>-- <br>not a signature<br><br>-- <br>Daryl Q<br>&lt;b&gt;WebSpider&lt;/b&gt; &amp; co',
+          'the HTML divider is not a signature'
+        );
+        // The signature's lines without the "-- " line are not the block either.
+        await call(client, 'update_draft', { uid: d.uid, body: 'B\n\nDaryl Q\n<b>WebSpider</b> & co', html: '<p>B</p>' });
+        d = await draft('sig d15');
+        assert.equal(text(d), 'B\n\nDaryl Q\n<b>WebSpider</b> & co\n\n-- \nDaryl Q\n<b>WebSpider</b> & co');
+        // The block with the current signature counts (CRLF too), and so does the stored draft's own block after the
+        // file changed, also in a reply, where the block runs on through the quote.
+        await call(client, 'update_draft', { uid: d.uid, body: 'C\r\n\r\n-- \r\nDaryl Q\r\n<b>WebSpider</b> & co\r\n', html: '<p>C</p>' });
+        d = await draft('sig d15');
+        assert.equal(text(d), 'C\n\n-- \nDaryl Q\n<b>WebSpider</b> & co', 'the current block counts with CRLF');
+        await call(client, 'create_draft', { reply_to_uid: 4, reply_to_folder: L.odd, subject: 'sig d15 reply', body: 'R', html: '<p>R</p>' });
+        const saved = await call(client, 'get_draft', { uid: (await draft('Re: sig d15 reply')).uid });
+        writeFileSync(sigFile, 'Brand New\n');
+        try {
+          await call(client, 'update_draft', {
+            uid: (await draft('Re: sig d15 reply')).uid,
+            body: saved.text.replace('R', 'R2'),
+            html: saved.html.replace('<p>R</p>', '<p>R2</p>'),
+          });
+          const r = await draft('Re: sig d15 reply');
+          assert.equal((text(r).match(/^-- $/gm) || []).length, 1, 'the reply keeps its one signature');
+          assert.ok(text(r).startsWith('R2\n\n-- \nDaryl Q\n'), text(r));
+          assert.ok(!text(r).includes('Brand New') && !r.parsed.html.includes('Brand New'), 'no second signature in a reply');
+          // The same edited body with the stored block cut short is a new body: it is signed.
+          await call(client, 'update_draft', { uid: r.uid, body: 'R3\n\n-- \nDaryl Q' });
+          assert.equal(text(await draft('Re: sig d15 reply')), 'R3\n\n-- \nDaryl Q\n\n-- \nBrand New');
         } finally {
           writeFileSync(sigFile, SIG);
         }
@@ -3046,6 +3091,71 @@ describe('attachment folder: startup and changes after it (B9)', () => {
     });
   });
 
+  it('a failed write removes the partial file; one the server cannot prove it created (no file ids, another file at the name) is left and named (D16)', async () => {
+    await withAttachments(b9Inbox(), [], async (mcp, r) => {
+      await call(mcp, 'list_attachments'); // makes outbox/ and received/
+      const received = join(r.dir, 'received');
+      // server.js imports these from node:fs; syncBuiltinESMExports carries the stand-ins over to its bindings.
+      const fs = require('node:fs');
+      const original = { writeSync: fs.writeSync, fstatSync: fs.fstatSync, realpath: fs.realpathSync.native };
+      let mode;
+      let noIds = false;
+      fs.writeSync = (fd, data, offset, length, ...rest) => {
+        if (!mode) return original.writeSync(fd, data, offset, length, ...rest);
+        original.writeSync(fd, data, offset, Math.min(length, 3)); // a partial file
+        if (mode === 'foreign') {
+          renameSync(join(received, 'x.pdf'), join(r.base, 'moved.pdf'));
+          writeFileSync(join(received, 'x.pdf'), 'FOREIGN');
+        }
+        throw Object.assign(new Error('ENOSPC: simulated'), { code: 'ENOSPC' });
+      };
+      fs.fstatSync = (fd, options) => {
+        const st = original.fstatSync(fd, options);
+        // FAT/exFAT and some network shares: every file id is 0.
+        return noIds && options?.bigint ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ino: 0n }) : st;
+      };
+      syncBuiltinESMExports();
+      const failed = async () => (await call(mcp, 'download_attachment', { uid: 2, index: 1 }))[0].failed;
+      const results = {};
+      try {
+        mode = 'plain';
+        results.plain = await failed();
+        results.plainLeft = readdirSync(received);
+        noIds = true;
+        results.noIds = await failed();
+        results.noIdsLeft = readFileSync(join(received, 'x.pdf'), 'utf8');
+        rmSync(join(received, 'x.pdf'));
+        mode = 'foreign';
+        noIds = false;
+        results.foreign = await failed();
+        results.foreignLeft = readFileSync(join(received, 'x.pdf'), 'utf8');
+        // The check before the write, on a file system without ids: the empty file is left and named too.
+        rmSync(join(received, 'x.pdf'));
+        mode = undefined;
+        noIds = true;
+        fs.realpathSync.native = (path, ...rest) => {
+          if (basename(path) === 'x.pdf') throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' });
+          return original.realpath(path, ...rest);
+        };
+        results.unchecked = await failed();
+      } finally {
+        Object.assign(fs, { writeSync: original.writeSync, fstatSync: original.fstatSync });
+        fs.realpathSync.native = original.realpath;
+        syncBuiltinESMExports();
+      }
+      const noIdsLeft = "received/x.pdf was left: this file system gives no file ids, so the server can't prove it is the file it created; remove it yourself if it is incomplete.";
+      assert.equal(results.plain, 'could not write received/x.pdf (ENOSPC)', 'with file ids the partial file is removed');
+      assert.deepEqual(results.plainLeft, [], 'no partial file left');
+      assert.equal(results.noIds, `could not write received/x.pdf (ENOSPC). ${noIdsLeft}`);
+      assert.equal(results.noIdsLeft, 'PDF', 'the partial file is left where the error says');
+      assert.equal(results.foreign, 'could not write received/x.pdf (ENOSPC). received/x.pdf was left: it is no longer the file the server created.');
+      assert.equal(results.foreignLeft, 'FOREIGN', 'the other file at the name is never removed');
+      assert.equal(results.unchecked, `could not check received/x.pdf (EIO). ${noIdsLeft}`);
+      assert.deepEqual(readdirSync(received), ['x.pdf'], 'the empty file is left and named');
+      assert.equal(readFileSync(join(r.base, 'moved.pdf'), 'utf8'), 'PDF', 'the moved partial file is not followed');
+    });
+  });
+
   it('list_attachments over 500 files in a folder: the newest 500, with outbox_total and outbox_truncated', async () => {
     const r = fresh();
     const mcp = await connectMcp(envFor(1, { ATTACHMENT_DIR: r.dir }));
@@ -3791,12 +3901,17 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
     }, { SMTP_SAVE_SENT: 'true' });
   });
 
-  it('the Proton match: a one-field ID (sent again after LOGIN), any case, within the first 200 characters', async () => {
+  it('the Proton match (D17): a one-field ID (sent again after LOGIN), any case, at the start after trimming, within the bound', async () => {
+    // "proton" just fits in the first SERVER_ID_NAME_CHARS characters after the spaces, then just doesn't.
+    const fits = SERVER_ID_NAME_CHARS - 'proton'.length;
     const cases = [
       { id: { name: 'Proton Mail Bridge' }, skipped: true, twice: true },
       { id: { name: 'PROTONMAIL BRIDGE', version: '1' }, skipped: true },
-      { id: { name: `${'x'.repeat(194)}proton`, version: '1' }, skipped: true },
-      { id: { name: `${'x'.repeat(195)}proton`, version: '1' }, skipped: false },
+      { id: { name: '  proton mail bridge  ', version: '1' }, skipped: true },
+      { id: { name: `${' '.repeat(fits)}proton`, version: '1' }, skipped: true },
+      { id: { name: `${' '.repeat(fits + 1)}proton`, version: '1' }, skipped: false },
+      { id: { name: 'Not Proton Mail Bridge', version: '1' }, skipped: false },
+      { id: { name: `${'x'.repeat(fits)}proton`, version: '1' }, skipped: false },
       { id: { name: 'Dovecot (proto)', version: '1' }, skipped: false },
       { skipped: false }, // ID advertised, answered NIL: serverInfo is {}
     ];
@@ -3832,5 +3947,7 @@ describe('provider compatibility: IMAP ID and Proton Mail Bridge (B11)', () => {
     assert.equal(sentCopySkipped(config({})), null);
     assert.equal(sentCopySkipped(config({}), { serverInfo: null }), null);
     assert.equal(sentCopySkipped(config({}), { serverInfo: { name: ['proton'] } }), null);
+    assert.equal(sentCopySkipped(config({}), { serverInfo: { name: 'Not Proton' } }), null, 'only a name that starts with it');
+    assert.equal(sentCopySkipped(config({}), { serverInfo: { name: ' protonmail ' } }), SKIPPED);
   });
 });
