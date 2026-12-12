@@ -11,6 +11,7 @@
 
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createServer, loadConfig, validateConfig, VERSION } from './server.js';
+import { resolvePasswords } from './credentials.js';
 
 async function main() {
   const config = loadConfig();
@@ -18,6 +19,13 @@ async function main() {
   if (problems.length) {
     for (const p of problems) console.error(p);
     console.error('Please set these variables before starting the server.');
+    process.exit(1);
+  }
+  // IMAP_PASSWORD_CREDENTIAL / SMTP_PASSWORD_CREDENTIAL: read once, now; the password stays in memory only.
+  try {
+    await resolvePasswords(config);
+  } catch (err) {
+    console.error(err.message);
     process.exit(1);
   }
 

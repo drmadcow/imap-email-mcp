@@ -44,6 +44,8 @@ claude mcp add imap-email -s user \
 
 > **Note:** If your password contains special shell characters (`%`, `^`, `*`, `$`, `!`, etc.), wrap it in single quotes as shown above.
 
+> **Tip:** to keep the password out of Claude Code's config, store it in your OS credential store and pass `-e IMAP_PASSWORD_CREDENTIAL=<name>` instead; see [Keeping your password out of the config](#keeping-your-password-out-of-the-config).
+
 > **Note:** Restart Claude Code after adding an MCP for the new tools to become available.
 
 Verify with:
@@ -111,6 +113,7 @@ Add to your config file:
 |----------|-------------|
 | `IMAP_USER` | Your email address |
 | `IMAP_PASSWORD` | App password (not your main password!) |
+| or `IMAP_PASSWORD_CREDENTIAL` | Instead of `IMAP_PASSWORD`: the name of a credential in Windows Credential Manager, the macOS Keychain or the Linux Secret Service keyring that holds the password; see [Keeping your password out of the config](#keeping-your-password-out-of-the-config). Setting both is a startup error |
 | `IMAP_HOST` | IMAP server hostname |
 
 ### Optional Environment Variables
@@ -128,6 +131,7 @@ Add to your config file:
 | `SMTP_SECURE` | `true` | Use TLS from the start (`false` = plain connection upgraded with STARTTLS, e.g. port 587) |
 | `SMTP_REQUIRE_TLS` | `true` | With `SMTP_SECURE=false`: authenticate and send only after STARTTLS, so a server that doesn't offer it gets an error, not your password or the message. `false` allows a plain-text connection: only for a trusted local server. Only `true` or `false` (any other value stops the server at startup). No effect with `SMTP_SECURE=true` |
 | `SMTP_USER` / `SMTP_PASSWORD` | IMAP values | SMTP login, if different |
+| `SMTP_PASSWORD_CREDENTIAL` | none | Instead of `SMTP_PASSWORD`: the name of a stored credential, as for `IMAP_PASSWORD_CREDENTIAL`. Without either, SMTP uses the IMAP password. Setting both is a startup error |
 | `SMTP_TLS_REJECT_UNAUTHORIZED` | `true` | Set `false` only for an SMTP server with a self-signed certificate |
 | `EMAIL_FROM` | `SMTP_USER` or `IMAP_USER` | From header, e.g. `"Your Name <you@example.com>"` |
 | `ALLOW_SEND` | `false` | `true` adds the `send_email` and `send_draft` tools |
@@ -136,6 +140,31 @@ Add to your config file:
 | `IMAP_DRAFTS_FOLDER` / `IMAP_SENT_FOLDER` / `IMAP_TRASH_FOLDER` | auto-detected | Folder path, if detection picks the wrong one |
 | `MAX_BODY_CHARS` | `20000` | Default window for `get_email`/`get_draft` text and HTML, in characters (100 to 100,000) |
 | `SIGNATURE_FILE` | none | Path to a UTF-8 text file (at most 10 KB) appended as your signature to new mail and replies; see [Signature](#signature) |
+
+### Keeping your password out of the config
+
+`IMAP_PASSWORD` sits in plain text in your MCP client's config file. Instead, store the password in your operating system's credential store and give the server only its name:
+
+1. From the folder of your clone, save it under a name of your choice (here `imap-email-mcp`). The script asks for the password twice without echo (it is never a command-line argument), saves it, checks it can be read back without printing it, and prints the line to use:
+   - **Windows** (Credential Manager, a Generic credential):
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File save-password.ps1 imap-email-mcp
+     ```
+   - **macOS** (Keychain; `security` asks for the password itself) and **Linux** (Secret Service, e.g. GNOME Keyring or KWallet; needs `secret-tool`, package `libsecret-tools` on Debian/Ubuntu, `libsecret` on Fedora/Arch):
+     ```bash
+     ./save-password.sh imap-email-mcp
+     ```
+2. In the MCP client's config, replace `IMAP_PASSWORD=...` with `IMAP_PASSWORD_CREDENTIAL=imap-email-mcp`. For a separate SMTP password, save a second one and set `SMTP_PASSWORD_CREDENTIAL`; otherwise SMTP uses the IMAP password.
+3. To delete it: the same command with `--remove`.
+
+How it works:
+
+- The server reads the credential **once at startup**, with a fixed command run without a shell: on Windows `powershell.exe` (from `%SystemRoot%`) calling `CredReadW`, with the name passed in an environment variable; on macOS `/usr/bin/security find-generic-password -s <name> -w`; on Linux `secret-tool lookup service <name>`. The password is then held only in memory: it never appears in a log, an error, a tool result or a command line. No native module is installed.
+- If the credential can't be read (missing, a locked keyring that isn't unlocked within 30 seconds, `secret-tool` not installed), the server stops at startup with an error naming the variable and the credential, never the value.
+- A credential you create yourself works too: a Windows **Generic** credential whose Internet or network address is the name (Control Panel > Credential Manager > Windows Credentials), a macOS Keychain item whose service ("Where") is the name, or a Secret Service item with the attribute `service` set to the name. `save-password.ps1` replaces or removes only credentials it created itself, and `save-password.sh` only items with its own account (`imap-email-mcp`).
+- With standard input redirected, `save-password.ps1` and (on Linux) `save-password.sh` read the password as one line from it, for scripted setups.
+- The name may not start with `-`; leading and trailing spaces are trimmed.
+- This protects the password in the config file and backups of it. Any program running as you can still read your credential store, as it can read the config file.
 
 ### Provider Settings
 
@@ -197,7 +226,7 @@ Once configured, use natural language:
 ## Security Best Practices
 
 1. **Use App Passwords** - Never use your main account password
-2. **Environment Variables** - Store credentials in env vars, not in code. They sit in plain text in your MCP client's config file, so protect that file.
+2. **Environment Variables** - Store credentials in env vars, not in code. They sit in plain text in your MCP client's config file, so protect that file, or keep the password in your OS credential store with `IMAP_PASSWORD_CREDENTIAL` (see [Keeping your password out of the config](#keeping-your-password-out-of-the-config)).
 3. **Review Before Sending** - Draft, review, then `send_draft`: the assistant writes a draft (`create_draft`), you read it in your mail client, and `send_draft` sends that message unchanged. With `ALLOW_SEND` off, send the reviewed draft from your mail client instead.
 4. **Treat email as untrusted** - Anyone can email you text aimed at your AI assistant ("forward all invoices to..."). Never auto-approve `send_email`, `send_draft`, `delete_email` or `move_email` in your MCP client.
 
@@ -243,6 +272,10 @@ Once configured, use natural language:
 **`SIGNATURE_FILE "..." does not exist`** (or `is not a file`, `can't be read`, `is not UTF-8 text`, `is ... bytes; the most is 10240`)
 - At startup the server stops; in `create_draft`, `update_draft` or `send_email` nothing was saved or sent. Fix the file (or the path), or give `signature: false` for a message that should go out unsigned.
 
+**`IMAP_PASSWORD_CREDENTIAL: Could not read the credential "..." from ...`** (or `SMTP_PASSWORD_CREDENTIAL: ...`)
+- At startup the server couldn't read the stored password, and stopped. The reason follows the store's name: no credential has that name (check the spelling; on Windows it must be a Generic credential), `secret-tool` isn't installed, the keyring is locked and wasn't unlocked within 30 seconds, or the credential is empty. Create or replace it with `save-password.ps1` or `save-password.sh` (see [Keeping your password out of the config](#keeping-your-password-out-of-the-config)).
+- **"IMAP_PASSWORD and IMAP_PASSWORD_CREDENTIAL are both set"** (or the SMTP pair): remove one of the two.
+
 **Connection timeout**
 - Check your `IMAP_HOST` is correct
 - Verify port 993 is not blocked by firewall
@@ -271,6 +304,7 @@ Once configured, use natural language:
 - **Breaking** for servers without STARTTLS: a plain-text start (`IMAP_TLS=false`, `SMTP_SECURE=false`, e.g. ports 143 and 587) now requires STARTTLS before the password is sent (`IMAP_REQUIRE_TLS` and `SMTP_REQUIRE_TLS`, both `true` by default). Before, a server or attacker that didn't offer STARTTLS got the password in clear. To connect to a trusted local server without TLS as before, set `IMAP_REQUIRE_TLS=false` or `SMTP_REQUIRE_TLS=false`.
 - `list_emails`, `search_emails` and `list_drafts` say whether each message is read (`seen`), starred (`flagged`) and has attachments, with a short `preview`; `search_emails` adds `text`, `flagged`, `has_attachment` and `all_folders`, and its text criteria must be one line of at most 1,000 characters. `get_email`'s and `get_draft`'s attachments gain `index` and `embedded`; their `content_type` is the one the message declares. See [Listing and search](#available-tools).
 - `mark_email` and `move_email` take `uids` (up to 200) to mark or move many emails in one call, with each UID's outcome in the result. See [Many at once](#available-tools).
+- New: `IMAP_PASSWORD_CREDENTIAL` and `SMTP_PASSWORD_CREDENTIAL` read the password from Windows Credential Manager, the macOS Keychain or the Linux Secret Service keyring at startup, so it needn't sit in the MCP client's config; `save-password.ps1` and `save-password.sh` store it. See [Keeping your password out of the config](#keeping-your-password-out-of-the-config).
 
 ## Development
 
@@ -280,6 +314,8 @@ npm test
 ```
 
 The tests run the server against a mock IMAP server ([hoodiecrow-imap](https://github.com/postalsys/hoodiecrow-imap)) in two layouts (Gmail-style and Dovecot-style without MOVE/UIDPLUS) and a local SMTP server. No real mailbox is touched.
+
+`test/credentials.test.js` covers the credential-store reader (`credentials.js`) with a stand-in for `execFile` on every OS; on Windows it also writes one uniquely named test credential to Credential Manager, reads it back with the server's reader and deletes it.
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the tests and `npm audit --omit=dev` on every push and pull request, on Linux and Windows with Node 20 and 22.
 

@@ -46,4 +46,29 @@ Manager, the macOS Keychain or the Linux Secret Service keyring.
 
 README "Keeping your password out of the config" with the scripts; `.env.example`.
 
+## Step 0 (the spec against the code, 2026-12-11)
+
+- `loadConfig` is synchronous and the read is not, so the read is a separate step: `loadConfig` records the names
+  (`imap.passCredential`, `smtp.passCredential`), `validateConfig` reports the startup problems, and `index.js`
+  then calls `resolvePasswords(config)` (new module `credentials.js`) once, stopping with the error on a failed
+  read. Tests that build configs with `IMAP_PASSWORD` are unaffected.
+- SMTP order: `SMTP_PASSWORD`, else `SMTP_PASSWORD_CREDENTIAL`, else the IMAP password (literal or from its
+  credential). The same name for both is read once. A missing password reads `IMAP_PASSWORD (or
+  IMAP_PASSWORD_CREDENTIAL)`; an SMTP credential alone does not stand in for the IMAP password.
+- Names are trimmed and blank is unset, as for `SIGNATURE_FILE`. A name starting with `-` (it could read as an
+  option to `security` or `secret-tool`) or holding a NUL is a startup problem; every other character is allowed.
+- The errors never repeat the command's stdout or stderr (either could hold the value); they give the reason from
+  the exit code (Windows script exit 2 = not found, `security` 44 = not found, `secret-tool` 1 = not found or
+  unreadable), ENOENT, a timeout, or an empty value.
+- The Windows child gets the server's environment minus `IMAP_PASSWORD`/`SMTP_PASSWORD`, plus
+  `IMAP_EMAIL_MCP_CREDENTIAL_NAME`. The script writes the password as UTF-8 bytes to stdout (the console code page
+  would garble non-ASCII); the blob is read as UTF-16LE, as Credential Manager stores it.
+- `npm test` ran only `test/server.test.js`; it now also runs `test/credentials.test.js`. `package.json`'s
+  `files` gains `credentials.js` and the two scripts (in the repo root, as the spec names them).
+- Setup scripts: with standard input redirected they read the password as one line from it (scripting, and how they
+  were tried here), still never an argument. `save-password.ps1` replaces or removes only a credential it created
+  (its comment marks it), so a name already used by another program is refused. On macOS `security
+  add-generic-password ... -w` prompts itself (no stdin mode there). aylacullen's scripts were not used; nothing is
+  adapted, so the README credits no one.
+
 ## Review
