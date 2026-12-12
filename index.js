@@ -35,7 +35,9 @@ async function main() {
   // Exit when the client closes the pipe, so the process never lingers after a session ends.
   process.stdin.on('close', () => process.exit(0));
 
-  const enabled = [config.allowSend && 'send', config.allowPermanentDelete && 'permanent delete'].filter(Boolean);
+  const enabled = [config.allowSend && 'send', config.allowPermanentDelete && 'permanent delete', config.attachmentDir && 'attachments'].filter(
+    Boolean
+  );
   console.error(
     `IMAP Email MCP Server ${VERSION} running on stdio` +
       (enabled.length ? ` (enabled: ${enabled.join(', ')})` : ' (send and permanent delete disabled)')
