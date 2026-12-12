@@ -11,6 +11,23 @@ otherwise), and with Proton Mail Bridge without manual Sent-folder settings.
   or only on request). Record it here.
 - Check hoodiecrow's ID plugin: can a test see what the client sent, and can it return a configurable server ID?
 
+Findings (2026-12-12, imapflow 2.12.2, hoodiecrow-imap as locked):
+
+- imapflow sends ID **by itself** in `startSession`: after STARTTLS when the server advertises `ID`, and again after
+  LOGIN if the first answer had fewer than two fields; never when `ID` isn't advertised. The fields are its
+  `clientInfo`, which merges `options.clientInfo` over defaults that include `vendor: "Postal Systems"` and a
+  `support-url`. An empty value is dropped from the command (`formatValue` gives `''`, then the entry is filtered),
+  so the client passes `clientInfo: { name, version: VERSION, vendor: null, 'support-url': null }` and no explicit ID
+  call is needed. The server's answer becomes `client.serverInfo` (lower-cased keys, prototype names skipped), or
+  stays `null` without ID.
+- hoodiecrow's `ID` plugin answers with `options.id` (e.g. `{ name: 'Proton Mail Bridge' }`), NIL without it. A test
+  plugin wrapping the `ID` handler sees the parsed field list the client sent; without the `ID` plugin the capability
+  isn't advertised, so a recording handler shows whether the client sent ID anyway.
+- Design within the goal: `sentCopySkipped(config, client)` takes the IMAP connection that would write the copy.
+  `send_email` first decides on the config alone (no IMAP connection for `false` or a Gmail/Outlook host), then again
+  on the connection it opens for the copy; `send_draft` decides on its own connection. The server's ID name is tested
+  only for "proton", case-insensitively, on its first 200 characters, and is never put in a result.
+
 ## Behaviour
 
 - **ID:** when the server advertises `ID`, the client sends `name: "imap-email-mcp"` and `version: <VERSION>`, and

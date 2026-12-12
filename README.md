@@ -104,7 +104,7 @@ Add to your config file:
 - **Delete** - Move to Trash (permanent deletion only when enabled)
 - **Attachments** - Optional (`ATTACHMENT_DIR`): save an email's attachments into one folder you chose, never overwriting anything, and attach files to drafts and sent mail only from that folder's `outbox/`, by name; no tool takes a path
 - **Send** - Optional (`ALLOW_SEND=true`): send a new email, or send a draft you reviewed exactly as saved; copies sent mail to your Sent folder
-- **Multi-provider support** - Gmail, Outlook, Yahoo, Fastmail, Dovecot/cPanel hosts and any standard IMAP provider; Drafts/Sent/Trash are found by their SPECIAL-USE flags
+- **Multi-provider support** - Gmail, Outlook, Yahoo, Fastmail, 163.com, Proton Mail Bridge, Dovecot/cPanel hosts and any standard IMAP provider; Drafts/Sent/Trash are found by their SPECIAL-USE flags
 
 ## Configuration
 
@@ -137,7 +137,7 @@ Add to your config file:
 | `EMAIL_FROM` | `SMTP_USER` or `IMAP_USER` | From header, e.g. `"Your Name <you@example.com>"` |
 | `ALLOW_SEND` | `false` | `true` adds the `send_email` and `send_draft` tools |
 | `ALLOW_PERMANENT_DELETE` | `false` | `true` lets `delete_email` remove mail for good (`permanent: true`) |
-| `SMTP_SAVE_SENT` | `auto` | Copy sent mail to Sent: `auto` skips Gmail and Outlook/Office 365 (they file it themselves), `true` always, `false` never |
+| `SMTP_SAVE_SENT` | `auto` | Copy sent mail to Sent: `auto` skips Gmail and Outlook/Office 365 (by `SMTP_HOST`) and [Proton Mail Bridge](#proton-mail-bridge) (by the IMAP server's ID), which file it themselves; `true` always, `false` never |
 | `IMAP_DRAFTS_FOLDER` / `IMAP_SENT_FOLDER` / `IMAP_TRASH_FOLDER` | auto-detected | Folder path, if detection picks the wrong one |
 | `MAX_BODY_CHARS` | `20000` | Default window for `get_email`/`get_draft` text and HTML, in characters (100 to 100,000) |
 | `SIGNATURE_FILE` | none | Path to a UTF-8 text file (at most 10 KB) appended as your signature to new mail and replies; see [Signature](#signature) |
@@ -179,6 +179,24 @@ How it works:
 | **Yahoo** | `imap.mail.yahoo.com` | `smtp.mail.yahoo.com` | Generate App Password in settings |
 | **Fastmail** | `imap.fastmail.com` | `smtp.fastmail.com` | App Password from Privacy & Security |
 | **iCloud** | `imap.mail.me.com` | `smtp.mail.me.com` | [Generate App Password](https://appleid.apple.com/) |
+| **163.com** (NetEase) | `imap.163.com` | `smtp.163.com` | Turn on IMAP/SMTP in the web mail's settings and use the authorization code it gives as the password. The server refuses to open folders for a client that doesn't identify itself; this one does (see below) |
+| **Proton Mail Bridge** | `127.0.0.1` | `127.0.0.1` | Ports 1143 and 1025, `IMAP_TLS=false`, `SMTP_SECURE=false`; see [Proton Mail Bridge](#proton-mail-bridge) |
+
+When the IMAP server advertises `ID` (RFC 2971), the client identifies itself as `imap-email-mcp` and its version, and sends nothing else (no vendor, operating system, user or host). The server's own ID is used only to recognise Proton Mail Bridge for `SMTP_SAVE_SENT=auto`; it is never shown to the assistant.
+
+### Proton Mail Bridge
+
+[Proton Mail Bridge](https://proton.me/mail/bridge) runs on your computer and serves your Proton mailbox over IMAP and SMTP on `127.0.0.1`:
+
+| Variable | Value |
+|----------|-------|
+| `IMAP_HOST` / `SMTP_HOST` | `127.0.0.1` |
+| `IMAP_PORT` / `IMAP_TLS` | `1143` / `false`: a plain start upgraded with STARTTLS, which is required by default (`IMAP_REQUIRE_TLS`) |
+| `SMTP_PORT` / `SMTP_SECURE` | `1025` / `false`: STARTTLS as well, required by default (`SMTP_REQUIRE_TLS`) |
+| `IMAP_USER` / `IMAP_PASSWORD` | The username and the **Bridge password** Bridge shows for the account, not your Proton account password (or store it with `IMAP_PASSWORD_CREDENTIAL`) |
+| `NODE_EXTRA_CA_CERTS` | Path of Bridge's certificate, exported from Bridge's settings (PEM), so Node trusts it |
+
+Bridge's certificate is self-signed. Trusting it with `NODE_EXTRA_CA_CERTS` (set with the other variables in your MCP client's config; Node reads it at startup) keeps certificate checks on; prefer it to `IMAP_TLS_REJECT_UNAUTHORIZED=false`/`SMTP_TLS_REJECT_UNAUTHORIZED=false`, which accept any certificate. Bridge files sent mail in Sent itself, so with `SMTP_SAVE_SENT=auto` no copy is added (`sent_copy: "skipped (provider files sent mail itself)"`).
 
 ## Available Tools
 
@@ -355,6 +373,7 @@ Once configured, use natural language:
 - New: `IMAP_PASSWORD_CREDENTIAL` and `SMTP_PASSWORD_CREDENTIAL` read the password from Windows Credential Manager, the macOS Keychain or the Linux Secret Service keyring at startup, so it needn't sit in the MCP client's config; `save-password.ps1` and `save-password.sh` store it. See [Keeping your password out of the config](#keeping-your-password-out-of-the-config).
 - New: `ATTACHMENT_DIR` adds `list_attachments` and `download_attachment`, which saves an email's attachments into `ATTACHMENT_DIR/received/` under a safe name made from the attachment's filename, never overwriting a file (`MAX_ATTACHMENT_BYTES`, 25 MiB by default, caps each). No tool takes a path. See [Attachments](#attachments).
 - New: `create_draft`, `update_draft` and `send_email` take `attachments`, the bare names of files in `ATTACHMENT_DIR/outbox/` (at most 10, the message at most 25 MiB); nothing outside `outbox/` can be attached, and a link, junction or hard-linked file is refused. `update_draft` now keeps a draft's attachments (2.0 dropped them) unless `attachments` replaces them. `body` and `html` must be text: before, a `body` given as `{ "path": ... }` made nodemailer read that file into the message. See [Attaching files](#attachments).
+- The client identifies itself with IMAP ID (name and version only) when the server supports it, as 163.com and other NetEase servers require; `SMTP_SAVE_SENT=auto` also skips the Sent copy for Proton Mail Bridge, which files sent mail itself. See [Provider Settings](#provider-settings) and [Proton Mail Bridge](#proton-mail-bridge).
 
 ## Development
 
