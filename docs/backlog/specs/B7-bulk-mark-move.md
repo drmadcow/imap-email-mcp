@@ -86,3 +86,10 @@ README tools table ("one or many").
 - `test/server.test.js`: the C1 test ("a connection lost after one UID is done…") asserts `partial_uids` without `res.partial`.
 - `test/server.test.js`: the 200-entry call in the validation test is the only place pinning both the one-SEARCH count and the far end of the batch (noted, no change asked).
 - PR #8's body: the test counts (18 new, 16 fail, 157 pass) and the Results bullets (mark without `not_attempted`, move's `failed` as "nothing changed") predate the review fixes.
+
+#### Leftover nits (fix check 2)
+
+- N3 `server.js:1664-1667` and `README.md:233`: `move_email`'s description and the README troubleshooting list don't quote the lost-connection reason "The connection was lost while moving UID … (its state is unknown: …)"; add it to the description's `failed` sentence and a troubleshooting entry.
+- N4 `server.js:1998-2002`: the bulk mark's `catch` puts any throw down to a lost connection (`not_attempted`'s wording), while `moveMany` uses `err.message` on a live connection; unreachable today. One clause in the description, or a usable-aware catch with a live-connection test.
+- C9 `test/server.test.js:2415`: the drop-on-the-first-change test doesn't assert which command the mock dropped.
+- C10 `test/server.test.js:2369`, `:2396`: the lost-connection reason string is written out twice instead of through one helper.
