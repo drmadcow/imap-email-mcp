@@ -399,6 +399,11 @@ async function withImap(config, fn) {
     connectionTimeout: config.imap.connectionTimeout,
     socketTimeout: config.imap.socketTimeout,
     logger: false,
+    // Sent as IMAP ID (RFC 2971) when the server advertises it (imapflow does this itself, after STARTTLS): some
+    // servers (163.com and other NetEase hosts) refuse SELECT from a client that hasn't identified itself. Only the
+    // name and version: imapflow's own vendor and support-url are cleared (an empty value isn't sent), and nothing
+    // about the OS, user or host is added.
+    clientInfo: { name: 'imap-email-mcp', version: VERSION, vendor: null, 'support-url': null },
   });
   // An 'error' event with no listener would crash the process. The awaited command reports the
   // failure to the caller; the event is logged to stderr for the operator.
@@ -2009,9 +2014,26 @@ function providerSavesSent(host) {
   return /(^|\.)(gmail\.com|googlemail\.com|office365\.com|outlook\.com|hotmail\.com|live\.com)$/i.test(host || '');
 }
 
-/** Why sent mail isn't filed in Sent here (SMTP_SAVE_SENT, or a provider that files it itself), or null to file it. */
-function sentCopySkipped(config) {
-  const save = config.saveSent === 'true' || (config.saveSent === 'auto' && !providerSavesSent(config.smtp.host));
+/** How much of the IMAP server's ID name is searched for "proton" (the server's own text, so bounded). */
+const SERVER_ID_NAME_CHARS = 200;
+
+/**
+ * Whether the IMAP server's ID (imapflow's serverInfo, set when the server answered ID) names Proton Mail Bridge,
+ * which files sent mail itself. The ID is the server's own text: it is only tested here, on a bounded prefix, and is
+ * never shown in a result or used to pick a folder, path or recipient.
+ */
+function imapServerSavesSent(client) {
+  const name = client?.serverInfo?.name;
+  return typeof name === 'string' && name.slice(0, SERVER_ID_NAME_CHARS).toLowerCase().includes('proton');
+}
+
+/**
+ * Why sent mail isn't filed in Sent here (SMTP_SAVE_SENT, or a provider that files it itself), or null to file it.
+ * With `client`, the IMAP connection that would write the copy, auto also skips for a server whose ID is Proton's.
+ */
+export function sentCopySkipped(config, client = null) {
+  const providerSaves = providerSavesSent(config.smtp.host) || imapServerSavesSent(client);
+  const save = config.saveSent === 'true' || (config.saveSent === 'auto' && !providerSaves);
   if (save) return null;
   return config.saveSent === 'false' ? 'skipped (SMTP_SAVE_SENT=false)' : 'skipped (provider files sent mail itself)';
 }
@@ -2972,10 +2994,12 @@ export const handlers = {
       transporter.close();
     }
 
+    // No IMAP connection yet: decide on the settings alone, then again on the connection that would write the copy.
     let sentCopy = sentCopySkipped(config);
     if (!sentCopy) {
       try {
         sentCopy = await withImap(config, async (client) =>
+          sentCopySkipped(config, client) ??
           appendSent(client, config, await buildRaw({ ...mail, messageId: info.messageId }, { keepBcc: true }), mail.date)
         );
       } catch (err) {
@@ -3042,7 +3066,7 @@ export const handlers = {
         // Sent. Nothing below throws: a failure is reported next to sent: true, so it never reads as "try again".
         // partial comes from these states, never from the wording of the messages.
         let copyFailed = false;
-        let sentCopy = sentCopySkipped(config);
+        let sentCopy = sentCopySkipped(config, client);
         if (!sentCopy) {
           try {
             sentCopy = await appendSent(client, config, restamp(msg.source, date, { keepBcc: true }), date);

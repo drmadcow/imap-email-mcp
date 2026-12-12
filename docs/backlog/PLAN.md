@@ -23,7 +23,7 @@ confirmed or approved. Nothing is merged without the owner's say-so.
 | **B8** | Password from the OS credential store instead of plain-text config | M | aylacullen | [B8](specs/B8-credential-store.md) | PR #9 |
 | **B9** | Attachment folder and `download_attachment` (received only) | M | JeremyYowell, woshihoujinxin, aylacullen | [B9](specs/B9-attachment-folder-download.md) | PR #10 |
 | **B10** | Attachments on drafts and sends, from the outbox folder only | M | aylacullen, JeremyYowell | [B10](specs/B10-attachments-outbox.md) | PR #11 |
-| **B11** | Provider compatibility: IMAP ID (163.com), Proton Mail Bridge | S | woshihoujinxin, aylacullen | [B11](specs/B11-provider-compat.md) | To do |
+| **B11** | Provider compatibility: IMAP ID (163.com), Proton Mail Bridge | S | woshihoujinxin, aylacullen | [B11](specs/B11-provider-compat.md) | PR #13 |
 
 ## Suggested order
 
