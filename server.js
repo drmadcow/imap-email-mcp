@@ -25,7 +25,7 @@ import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer';
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.0.1';
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
@@ -181,6 +181,20 @@ function oneLine(value) {
 function optionalString(args, key) {
   return Object.prototype.hasOwnProperty.call(args, key) && args[key] !== null ? args[key] : undefined;
 }
+
+/**
+ * A text argument, or undefined when absent. Anything but a string is refused: nodemailer treats an object such as
+ * { path: "..." } or { href: "..." } as "read this file or URL", so a non-string must never reach a message.
+ */
+function textArg(args, key) {
+  const v = optionalString(args, key);
+  if (v === undefined || typeof v === 'string') return v;
+  const kind = Array.isArray(v) ? 'an array' : typeof v === 'object' ? 'an object' : `a ${typeof v}`;
+  throw new InputError(`${key} must be text, not ${kind}`);
+}
+
+/** nodemailer never reads a local file or fetches a URL for any message this server builds or sends. */
+const NO_CONTENT_ACCESS = { disableFileAccess: true, disableUrlAccess: true };
 
 // ---------------------------------------------------------------------------
 // IMAP helpers
@@ -457,10 +471,27 @@ async function assertExists(client, uid, folder) {
 // Composing
 // ---------------------------------------------------------------------------
 
-async function buildRaw(mail, { keepBcc }) {
-  const node = new MailComposer(mail).compile();
+export async function buildRaw(mail, { keepBcc }) {
+  const node = new MailComposer({ ...mail, ...NO_CONTENT_ACCESS }).compile();
   node.keepBcc = keepBcc;
   return node.build();
+}
+
+/** Send `mail` over SMTP with file and URL access off, on the transport and on the message. */
+export async function sendMessage(config, mail) {
+  const transporter = nodemailer.createTransport({
+    host: config.smtp.host,
+    port: config.smtp.port,
+    secure: config.smtp.secure,
+    auth: { user: config.smtp.user, pass: config.smtp.pass },
+    tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
+    ...NO_CONTENT_ACCESS,
+  });
+  try {
+    return await transporter.sendMail({ ...mail, ...NO_CONTENT_ACCESS });
+  } finally {
+    transporter.close();
+  }
 }
 
 function extractMessageIds(value) {
@@ -495,21 +526,21 @@ function reSubject(subject) {
 
 /** Build the nodemailer message object from tool args (plus optional reply context). */
 function mailFromArgs(config, args, reply) {
-  const to = oneLine(optionalString(args, 'to')) ?? reply?.to;
+  const to = oneLine(textArg(args, 'to')) ?? reply?.to;
   if (!to || (Array.isArray(to) && !to.length)) {
     throw new InputError('to is required (or give reply_to_uid to reply to the sender)');
   }
-  let subject = oneLine(optionalString(args, 'subject'));
+  let subject = oneLine(textArg(args, 'subject'));
   if (reply) subject = reSubject(subject ?? reply.subject);
   if (subject === undefined) throw new InputError('subject is required');
   return {
     from: config.from,
     to,
-    cc: oneLine(optionalString(args, 'cc')),
-    bcc: oneLine(optionalString(args, 'bcc')),
+    cc: oneLine(textArg(args, 'cc')),
+    bcc: oneLine(textArg(args, 'bcc')),
     subject,
-    text: optionalString(args, 'body') ?? '',
-    html: optionalString(args, 'html'),
+    text: textArg(args, 'body') ?? '',
+    html: textArg(args, 'html'),
     inReplyTo: reply?.inReplyTo,
     references: reply?.references,
     date: new Date(),
@@ -801,7 +832,8 @@ export const handlers = {
     const limit = parseLimit(args.limit);
     const query = {};
     for (const key of ['subject', 'from', 'to', 'body']) {
-      if (typeof args[key] === 'string' && args[key].trim()) query[key] = args[key];
+      const v = textArg(args, key);
+      if (v !== undefined && v.trim()) query[key] = v;
     }
     const since = parseDate(args.since_date, 'since_date');
     const before = parseDate(args.before_date, 'before_date');
@@ -849,9 +881,9 @@ export const handlers = {
       const old = await readMessage(client, folder, uid, { maxChars: Infinity, includeHtml: true });
       if (!old) throw new InputError(`No draft with UID ${uid} in "${folder}"`);
       const p = old._raw;
-      const pick = (key, current) => (optionalString(args, key) !== undefined ? args[key] : current);
+      const pick = (key, current) => textArg(args, key) ?? current;
       // Kept recipients pass through as parsed address objects, so names are not re-quoted.
-      const addr = (key) => (optionalString(args, key) !== undefined ? oneLine(args[key]) : p[key]?.value);
+      const addr = (key) => oneLine(textArg(args, key)) ?? p[key]?.value;
       const mail = {
         from: config.from,
         to: addr('to'),
@@ -996,19 +1028,7 @@ export const handlers = {
       mail = mailFromArgs(config, args, undefined);
     }
 
-    const transporter = nodemailer.createTransport({
-      host: config.smtp.host,
-      port: config.smtp.port,
-      secure: config.smtp.secure,
-      auth: { user: config.smtp.user, pass: config.smtp.pass },
-      tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
-    });
-    let info;
-    try {
-      info = await transporter.sendMail(mail);
-    } finally {
-      transporter.close();
-    }
+    const info = await sendMessage(config, mail);
 
     let sentCopy;
     const save = config.saveSent === 'true' || (config.saveSent === 'auto' && !providerSavesSent(config.smtp.host));
