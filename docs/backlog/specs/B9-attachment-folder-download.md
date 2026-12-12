@@ -108,3 +108,11 @@ pi's review of `bb524cf` (one finding, ten nits), and the reviewing agent's own 
 | R1 (defect) imapflow decodes by the part's MIME header: a server answering `BODY[n.MIME]` empty got a base64 or quoted-printable attachment saved still encoded | Fixed: the header's transfer encoding must match the structure's, else the attachment is `failed` ("not saved: …") and nothing is read or written; test with a server that answers every part header empty (base64 and quoted-printable refused, an unencoded one still saved) |
 | R2 a file created and then found elsewhere (`received/` swapped between the check and the create), or not resolvable, was left behind empty | Fixed: `removeCreated` removes it only while the entry at the path is the very file created (`fstat` of the open file against `lstat` of the path: device and file id); the write-failure path uses the same check instead of an unconditional unlink. Node has no `openat`, so the create can't be made relative to a held folder. Tests for both (the post-create check made to see another folder, then to fail) |
 | R3 the 100 MiB ceiling and 100 per call | Kept: the ceiling bounds the memory of one download (now held once); 100 per call bounds one call's work, and the rest are saved by `index` |
+
+#### Leftover nits (fix check 1)
+
+- New-1 `server.js:2366`: the `not attempted` reason still says "at most 100 per call"; make it "at most 100 are tried per call" (and `test/server.test.js:2695`).
+- New-2 `server.js:982`, `:1035`: on a server answering `BODY[n.MIME]` empty, an attachment over the limit only once decoded is `failed` (encoding mismatch) instead of `refused` with the limit; check the measured size first.
+- New-3 `server.js:792-795`, `:805-806`: `folderChanged` offers "put the real folder back at ATTACHMENT_DIR's <sub>/" also when the reason is ATTACHMENT_DIR itself; no test moves ATTACHMENT_DIR after startup.
+- New-4 `server.js:887-897`, `:942`: `removeCreated` never removes on a filesystem that reports inode 0 (so "no partial file" holds only where inodes are reported), and no test reaches the identity check with a foreign file at the name.
+- New-5 `test/server.test.js:2688`: the folder test's RegExp escapes only `[`/`]`, so the `.` in `INBOX.Drafts` is a wildcard.
