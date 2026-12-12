@@ -16,7 +16,7 @@ confirmed or approved. Nothing is merged without the owner's say-so.
 | **B1** | CI on GitHub Actions (tests and audit, Node 20 and 22, Linux and Windows) and Dependabot | S | JeremyYowell | [B1](specs/B1-ci-dependabot.md) | To do |
 | **B2** | `send_draft`: send a saved draft exactly as written, then remove it from Drafts | S | aylacullen | [B2](specs/B2-send-draft.md) | PR #3 |
 | **B3** | Better replies: `reply_all` and a quoted original | S | aylacullen | [B3](specs/B3-reply-all-quote.md) | PR #4 |
-| **B4** | Signature file appended to new mail and replies | S | aylacullen | [B4](specs/B4-signature.md) | To do |
+| **B4** | Signature file appended to new mail and replies | S | aylacullen | [B4](specs/B4-signature.md) | PR #5 |
 | **B5** | Require TLS on STARTTLS connections (SMTP and IMAP) | XS | aylacullen | [B5](specs/B5-require-tls.md) | To do |
 | **B6** | Richer listing and search: previews, flags, attachments, starred, any text, all folders | M | aylacullen | [B6](specs/B6-listing-search.md) | To do |
 | **B7** | Bulk `mark_email` and `move_email` (a list of UIDs) | S | aylacullen | [B7](specs/B7-bulk-mark-move.md) | To do |
@@ -41,11 +41,14 @@ folder that B10 attaches from; B10, the riskiest, comes last but one.
 | D4 | 2026-12-10 | Delete stays single-message; bulk is only for mark and move. |
 | D5 | 2026-12-10 | Every tool that sends exists only with `ALLOW_SEND=true`. |
 | D6 | 2026-12-10 | Not in this backlog: HTTP/remote hosting (brunosousa38), permanent delete of anything already in Trash without `ALLOW_PERMANENT_DELETE` (aylacullen). |
-| D7 | 2026-12-10 | The version stays `2.0.0` through the run (stacked branches would conflict on it); the release version is set when the owner merges. Each spec's changes go in README's "What changed" section under a "Since 2.0" heading. |
+| D7 | 2026-12-10 | The version stays `2.0.0` through the run (stacked branches would conflict on it); the release version is set when the owner merges. Each spec's changes go in README's "What changed" section under a "Since 2.0" heading. (D14 sets 2.1.0 at the end of the backlog.) |
 | D8 | 2026-12-10 | Stage agents are `general-purpose` (Opus, high effort): webspider_cms's `backlog-builder` and `backlog-reviewer` types are not available in this repo's sessions. |
 | D9 | 2026-12-10 | CI runs on GitHub-hosted runners (this repo has no self-hosted runner). After B1, CI is a gate like the tests. |
 | D10 | 2026-12-10 | `pi` runs through `C:/Code/webspider_cms/tools/pi_watch.ps1` from this repo's root, with an untracked `tools/pi-reviewer.md` describing this repo's tests. The confirmation email is sent from webspider_cms (`php bin/send-test-mail.php`). |
 | D11 | 2026-12-11 | The owner: keep PRs quiet. One comment per review step at most, and no comment per round of nit-only checks: nits found after a fix check go in the one **Review fixes** comment as "recorded". PR #1's 32 comments were cut to 14. |
+| D12 | 2026-12-11 | The owner: a reply whose original lists only the user's own addresses in Reply-To/From fails and asks for `to` (B3), instead of being addressed back to the user as in 2.0. An agent that means to reply to someone else must not silently send to the user. |
+| D13 | 2026-12-11 | The owner: when SMTP fails after the message data was handed over (a timeout or a dropped connection before the server's reply), `send_email` and `send_draft` report that it is unknown whether the message was sent and to check Sent before retrying, instead of a plain error that invites a retry and a second send. Done in the leftover nits sweep. |
+| D14 | 2026-12-11 | The owner: the version stays 2.0.0 through the items, and the end of this backlog is **2.1.0**. The leftover nits sweep PR sets it in `package.json`, `package-lock.json` (`npm version minor --no-git-tag-version`, which also corrects the lock file's stale 1.0.0) and `server.js`'s `VERSION`, adds a test that `VERSION` equals `package.json`'s version, and heads the README "Since 2.0" list as 2.1.0. Once the owner has merged the stack into `main`, Claude creates and pushes the annotated tag `v2.1.0` on that merge commit. |
 
 ## Gate (every item)
 
@@ -79,3 +82,6 @@ Leftover nits from PR #1's last fix check (16) are listed below under `Leftover 
 ## Leftover nits sweep (after the last item)
 
 One branch off the last approved item, one PR: fix every line under a `Leftover nits` heading (PR #1's above, and each spec's review section), or record why not. It gets the same review: its first review's nits are fixed, and the same rule applies after a fix check.
+
+- D14: set the version to 2.1.0 (package.json, package-lock.json, server.js VERSION, a test that they match, README).
+- D13: the "unknown whether sent" error for `send_email` and `send_draft` (with a test that drops the SMTP connection after DATA).

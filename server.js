@@ -16,6 +16,8 @@
  * @license MIT
  */
 
+import { readFileSync, statSync } from 'node:fs';
+import { resolve as resolvePath } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { ImapFlow } from 'imapflow';
@@ -32,6 +34,8 @@ const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
 /** The largest message send_draft sends: 25 MiB (26,214,400 bytes), about the limit most providers put on one message. */
 const MAX_SEND_BYTES = 25 * 1024 * 1024;
+/** The largest SIGNATURE_FILE: 10 KB (10,240 bytes). */
+const MAX_SIGNATURE_BYTES = 10 * 1024;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -92,6 +96,11 @@ export function loadConfig(env = process.env) {
       trash: env.IMAP_TRASH_FOLDER || null,
     },
     maxBodyChars: envInt(env, 'MAX_BODY_CHARS', 20000, invalid),
+    // The operator's setting, resolved once so a later change of working directory can't point it elsewhere.
+    signatureFile:
+      env.SIGNATURE_FILE !== undefined && String(env.SIGNATURE_FILE).trim() !== ''
+        ? resolvePath(String(env.SIGNATURE_FILE).trim())
+        : null,
   };
 }
 
@@ -108,7 +117,48 @@ export function validateConfig(config) {
   if (!['auto', 'true', 'false'].includes(config.saveSent)) {
     problems.push(`SMTP_SAVE_SENT must be auto, true or false (got "${config.saveSent}")`);
   }
+  if (config.signatureFile) {
+    try {
+      readSignature(config);
+    } catch (err) {
+      problems.push(err.message);
+    }
+  }
   return problems;
+}
+
+/**
+ * The signature from SIGNATURE_FILE, read now (every compose reads it, so edits apply without a restart): UTF-8,
+ * a leading BOM dropped, line breaks as \n, trailing line breaks trimmed. Null when SIGNATURE_FILE is unset or the
+ * file is empty. A file that is missing, unreadable, not UTF-8 or over 10 KB is an error naming SIGNATURE_FILE.
+ * The path is the operator's; no tool argument or email content ever chooses it.
+ */
+function readSignature(config) {
+  const file = config.signatureFile;
+  if (!file) return null;
+  const name = `SIGNATURE_FILE "${file}"`;
+  const tooBig = (bytes) => new Error(`${name} is ${bytes} bytes; the most is ${MAX_SIGNATURE_BYTES} (10 KB)`);
+  let data;
+  try {
+    const st = statSync(file);
+    if (!st.isFile()) throw new Error(`${name} is not a file`);
+    if (st.size > MAX_SIGNATURE_BYTES) throw tooBig(st.size);
+    data = readFileSync(file);
+  } catch (err) {
+    if (err.code === 'ENOENT') throw new Error(`${name} does not exist`);
+    if (err.code) throw new Error(`${name} can't be read (${err.code})`);
+    throw err;
+  }
+  // It may have grown between the stat and the read.
+  if (data.length > MAX_SIGNATURE_BYTES) throw tooBig(data.length);
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+  } catch {
+    throw new Error(`${name} is not UTF-8 text`);
+  }
+  text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+  return text || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +655,55 @@ function quoteOriginal(reply) {
   };
 }
 
+/** The signature argument: true (the default) appends SIGNATURE_FILE's signature, false leaves it out of this message. */
+function signatureOption(args) {
+  const v = optionalString(args, 'signature');
+  if (v !== undefined && typeof v !== 'boolean') throw new InputError('signature must be true or false');
+  return v !== false;
+}
+
+/** The signature, or null; a problem with the file stops the compose before anything is saved or sent. */
+function composeSignature(config) {
+  try {
+    return readSignature(config);
+  } catch (err) {
+    throw new InputError(`${err.message}. Nothing was saved or sent; fix the file and try again.`);
+  }
+}
+
+/** The signature as HTML: escaped, its line breaks as <br>. */
+const signatureHtml = (signature) => escapeHtml(signature).replace(/\n/g, '<br>');
+
+/**
+ * The body with the signature after it: text + a blank line + "-- " + the signature, in the body's line endings
+ * (CRLF when the body has any); HTML (only when there is HTML) + <br><br>-- <br> + the escaped signature. Trailing
+ * line breaks of the body are trimmed first. A reply's quote goes after this, below the signature.
+ */
+function withSignature({ text, html }, signature) {
+  if (!signature) return { text, html };
+  const body = text === undefined || text === null ? '' : String(text);
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const trimmed = body.replace(/(\r?\n)+$/, '');
+  return {
+    text: `${trimmed ? `${trimmed}${eol}${eol}` : ''}-- ${eol}${signature.replace(/\n/g, eol)}`,
+    html: html !== undefined && html !== null && html !== '' ? `${html}<br><br>-- <br>${signatureHtml(signature)}` : html,
+  };
+}
+
+/**
+ * Whether a body already has a signature: in text, a "-- " delimiter line or the signature's lines as whole lines (any
+ * line endings); in HTML, the "<br>-- <br>" delimiter withSignature writes or the current signature's block. The
+ * delimiter catches a signature written before SIGNATURE_FILE was edited, so an update never stacks two.
+ */
+const textHasSignature = (text, signature) => {
+  const t = `\n${String(text ?? '').replace(/\r\n?/g, '\n')}\n`;
+  return t.includes('\n-- \n') || t.includes(`\n${signature}\n`);
+};
+const htmlHasSignature = (html, signature) => {
+  const h = String(html ?? '');
+  return h.includes('<br>-- <br>') || h.includes(`-- <br>${signatureHtml(signature)}`);
+};
+
 /** reply_all and quote_original: booleans, and only with reply_to_uid. */
 function replyOptions(args) {
   const out = {};
@@ -646,8 +745,10 @@ function mailFromArgs(config, args, reply, { replyAll }) {
   let subject = oneLine(optionalString(args, 'subject'));
   if (reply) subject = reSubject(subject ?? reply.subject);
   if (subject === undefined) throw new InputError('subject is required');
+  // Body, then the signature, then (for a reply) the quote.
+  const signature = signatureOption(args) ? composeSignature(config) : null;
   const { text, html } = withQuote(
-    { text: optionalString(args, 'body') ?? '', html: optionalString(args, 'html') },
+    withSignature({ text: optionalString(args, 'body') ?? '', html: optionalString(args, 'html') }, signature),
     reply && reply.text !== undefined ? quoteOriginal(reply) : null
   );
   return {
@@ -806,6 +907,14 @@ const composeProps = {
   cc: { type: 'string', description: 'CC recipients, comma-separated' },
   bcc: { type: 'string', description: 'BCC recipients, comma-separated' },
 };
+const signatureProp = {
+  signature: {
+    type: 'boolean',
+    description:
+      "Append the user's signature (the server's SIGNATURE_FILE, when set) below the body and above any quote. " +
+      'Default true; false leaves it out of this message.',
+  },
+};
 const replyProps = {
   reply_to_uid: uidProp(
     'UID of the message being replied to. Adds In-Reply-To/References so it threads, prefixes "Re:", defaults "to" ' +
@@ -911,7 +1020,7 @@ export function toolDefinitions(config) {
     {
       name: 'create_draft',
       description: 'Save a new draft in the Drafts folder for the user to review and send from their mail client.',
-      inputSchema: { type: 'object', properties: { ...composeProps, ...replyProps } },
+      inputSchema: { type: 'object', properties: { ...composeProps, ...signatureProp, ...replyProps } },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     {
@@ -922,7 +1031,16 @@ export function toolDefinitions(config) {
         partialHint('the new version was saved but the old one is still in Drafts'),
       inputSchema: {
         type: 'object',
-        properties: { uid: uidProp('UID of the draft to replace (from list_drafts)'), ...composeProps },
+        properties: {
+          uid: uidProp('UID of the draft to replace (from list_drafts)'),
+          ...composeProps,
+          signature: {
+            type: 'boolean',
+            description:
+              "With a new body or html: append the user's signature (SIGNATURE_FILE) unless that body already has one " +
+              '(a "-- " line, or the signature itself), so it never appears twice. A kept body stays as saved. Default true; false leaves it out.',
+          },
+        },
         required: ['uid'],
       },
       // The old version is removed, so this is not undoable.
@@ -989,7 +1107,7 @@ export function toolDefinitions(config) {
       name: 'send_email',
       description:
         'Send an email immediately over SMTP. This cannot be undone. Prefer create_draft unless the user explicitly asked to send.',
-      inputSchema: { type: 'object', properties: { ...composeProps, ...replyProps } },
+      inputSchema: { type: 'object', properties: { ...composeProps, ...signatureProp, ...replyProps } },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     });
     tools.push({
@@ -1135,6 +1253,10 @@ export const handlers = {
 
   async update_draft(config, args) {
     const uid = parseUid(args.uid);
+    const newBody = optionalString(args, 'body') !== undefined;
+    const newHtml = optionalString(args, 'html') !== undefined;
+    // Only a new body or html gets the signature; a kept body is kept as stored.
+    const signature = signatureOption(args) && (newBody || newHtml) ? composeSignature(config) : null;
     return withImap(config, async (client) => {
       const folder = await requireSpecialFolder(client, config, 'drafts');
       const old = await readMessage(client, folder, uid, { maxChars: Infinity, includeHtml: true });
@@ -1155,6 +1277,12 @@ export const handlers = {
         references: extractMessageIds(p.references).join(' ') || undefined,
         date: new Date(),
       };
+      if (signature) {
+        // A body that already has a signature (say, the draft's own body, edited, even if the file changed since) doesn't get a second one.
+        const signed = withSignature(mail, signature);
+        if (newBody && !textHasSignature(mail.text, signature)) mail.text = signed.text;
+        if (newHtml && !htmlHasSignature(mail.html, signature)) mail.html = signed.html;
+      }
       const raw = await buildRaw(mail, { keepBcc: true });
       // Save the new version first, so a failure can never lose the draft.
       await client.mailboxOpen(folder);
