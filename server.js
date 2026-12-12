@@ -46,6 +46,16 @@ function envBool(value, fallback) {
   return /^(1|true|yes|on)$/i.test(String(value).trim());
 }
 
+/** true or false (any case) from the environment, blank for the default; anything else is reported by validateConfig. */
+function envTrueFalse(env, name, fallback, invalid) {
+  const raw = env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const v = String(raw).trim().toLowerCase();
+  if (v === 'true' || v === 'false') return v === 'true';
+  invalid.push(`${name} must be true or false (got "${raw}")`);
+  return fallback;
+}
+
 /** A positive whole number from the environment; anything else is reported by validateConfig. */
 function envInt(env, name, fallback, invalid) {
   const raw = env[name];
@@ -75,6 +85,8 @@ export function loadConfig(env = process.env) {
       user: imapUser,
       pass: imapPass,
       rejectUnauthorized: env.IMAP_TLS_REJECT_UNAUTHORIZED !== 'false',
+      // With IMAP_TLS=false: log in only after STARTTLS has upgraded the connection.
+      requireTls: envTrueFalse(env, 'IMAP_REQUIRE_TLS', true, invalid),
       connectionTimeout: envInt(env, connectionTimeoutVar, 15000, invalid),
       socketTimeout: envInt(env, 'IMAP_SOCKET_TIMEOUT', 300000, invalid),
     },
@@ -85,6 +97,8 @@ export function loadConfig(env = process.env) {
       user: env.SMTP_USER || imapUser,
       pass: env.SMTP_PASSWORD || imapPass,
       rejectUnauthorized: env.SMTP_TLS_REJECT_UNAUTHORIZED !== 'false',
+      // With SMTP_SECURE=false: authenticate and send only after STARTTLS has upgraded the connection.
+      requireTls: envTrueFalse(env, 'SMTP_REQUIRE_TLS', true, invalid),
     },
     from: env.EMAIL_FROM || env.SMTP_USER || imapUser,
     allowSend: envBool(env.ALLOW_SEND, false),
@@ -239,11 +253,30 @@ function optionalString(args, key) {
 // IMAP helpers
 // ---------------------------------------------------------------------------
 
+/** IMAP_REQUIRE_TLS's advice, after a refused STARTTLS. */
+const IMAP_TLS_ADVICE = 'Use IMAP_TLS=true (port 993), or set IMAP_REQUIRE_TLS=false only for a trusted local server.';
+
+/**
+ * With IMAP_TLS=false and IMAP_REQUIRE_TLS (the default), imapflow logs in only after STARTTLS (doSTARTTLS: true) and
+ * otherwise fails with tlsFailed set, before LOGIN. That failure is reported naming the setting; the library's reason
+ * carries no credential.
+ */
+function imapTlsError(client, err) {
+  if (!err?.tlsFailed) return err;
+  if (!client.capabilities?.has('STARTTLS')) {
+    return new Error(`The IMAP server did not offer STARTTLS, so the password was not sent. ${IMAP_TLS_ADVICE}`);
+  }
+  return new Error(`STARTTLS with the IMAP server failed (${err.message}), so the password was not sent. ${IMAP_TLS_ADVICE}`);
+}
+
 async function withImap(config, fn) {
+  const requireStartTls = !config.imap.secure && config.imap.requireTls;
   const client = new ImapFlow({
     host: config.imap.host,
     port: config.imap.port,
     secure: config.imap.secure,
+    // Unset is imapflow's opportunistic STARTTLS (IMAP_REQUIRE_TLS=false); true together with secure is an error.
+    ...(requireStartTls ? { doSTARTTLS: true } : {}),
     auth: { user: config.imap.user, pass: config.imap.pass },
     tls: { rejectUnauthorized: config.imap.rejectUnauthorized },
     connectionTimeout: config.imap.connectionTimeout,
@@ -253,7 +286,11 @@ async function withImap(config, fn) {
   // An 'error' event with no listener would crash the process. The awaited command reports the
   // failure to the caller; the event is logged to stderr for the operator.
   client.on('error', (err) => console.error(`[imap-email-mcp] IMAP connection error: ${err?.message || err}`));
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (err) {
+    throw requireStartTls ? imapTlsError(client, err) : err;
+  }
   try {
     return await fn(client);
   } finally {
@@ -782,14 +819,52 @@ async function appendSent(client, config, raw, date) {
   return `saved to "${sent}"`;
 }
 
+/** STARTTLS is required on a plain-text start (SMTP_SECURE=false) unless SMTP_REQUIRE_TLS=false. */
+function smtpRequiresStartTls(config) {
+  return !config.smtp.secure && config.smtp.requireTls;
+}
+
 function smtpTransport(config) {
   return nodemailer.createTransport({
     host: config.smtp.host,
     port: config.smtp.port,
     secure: config.smtp.secure,
+    // nodemailer then sends STARTTLS even when EHLO doesn't list it, and fails (ETLS) before AUTH if it doesn't work.
+    ...(smtpRequiresStartTls(config) ? { requireTLS: true } : {}),
     auth: { user: config.smtp.user, pass: config.smtp.pass },
     tls: { rejectUnauthorized: config.smtp.rejectUnauthorized },
   });
+}
+
+/** SMTP_REQUIRE_TLS's advice, after a refused STARTTLS. */
+const SMTP_TLS_ADVICE = 'Use SMTP_SECURE=true (port 465), or set SMTP_REQUIRE_TLS=false only for a trusted local server.';
+
+/**
+ * Node's codes for a certificate that failed verification. Verification happens only in a TLS handshake, and with
+ * SMTP_SECURE=false the only handshake is the STARTTLS upgrade, before AUTH.
+ */
+const TLS_CERT_ERROR =
+  /^(CERT_|UNABLE_TO_|DEPTH_ZERO_SELF_SIGNED_CERT$|SELF_SIGNED_CERT_IN_CHAIN$|INVALID_CA$|HOSTNAME_MISMATCH$|ERR_TLS_CERT_ALTNAME_INVALID$)/;
+
+/**
+ * sendMail, with a failed required STARTTLS reported naming the setting: ETLS (which nodemailer raises only while
+ * upgrading, before AUTH and DATA), or the handshake's certificate error, which nodemailer passes on as ESOCKET with
+ * the certificate code in originalCode. The server's reply and the library's reason carry no credential. Any other
+ * error is passed on as it is.
+ */
+async function smtpSend(config, transporter, mail) {
+  try {
+    return await transporter.sendMail(mail);
+  } catch (err) {
+    const certificate = err?.code === 'ESOCKET' && TLS_CERT_ERROR.test(String(err.originalCode ?? ''));
+    if (!smtpRequiresStartTls(config) || (err?.code !== 'ETLS' && !certificate)) throw err;
+    const refused = err.code === 'ETLS' && err.command === 'STARTTLS' && typeof err.response === 'string' && err.response !== '';
+    throw new Error(
+      refused
+        ? `The SMTP server did not offer STARTTLS, so neither the password nor the message was sent. ${SMTP_TLS_ADVICE}`
+        : `STARTTLS with the SMTP server failed (${err.message}), so neither the password nor the message was sent. ${SMTP_TLS_ADVICE}`
+    );
+  }
 }
 
 /**
@@ -1416,7 +1491,7 @@ export const handlers = {
     const transporter = smtpTransport(config);
     let info;
     try {
-      info = await transporter.sendMail(mail);
+      info = await smtpSend(config, transporter, mail);
     } finally {
       transporter.close();
     }
@@ -1479,7 +1554,7 @@ export const handlers = {
         const transporter = smtpTransport(config);
         let info;
         try {
-          info = await transporter.sendMail({ raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to } });
+          info = await smtpSend(config, transporter, { raw: restamp(msg.source, date, { keepBcc: false }), envelope: { from, to } });
         } finally {
           transporter.close();
         }
